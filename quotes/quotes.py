@@ -44,10 +44,15 @@ class Quotes(commands.Cog):
     def __init__(self, bot: Red):
         self.bot = bot
         self.session: aiohttp.ClientSession | None = None
+        self.context_command = None
 
     def cog_unload(self):
         if self.session and not self.session.closed:
             self.bot.loop.create_task(self.session.close())
+        if self.context_command is not None:
+            cmd = self.context_command
+            self.bot.tree.remove_command(cmd.name, type=cmd.type)
+            self.context_command = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self.session is None or self.session.closed:
@@ -260,8 +265,7 @@ class Quotes(commands.Cog):
         await notice.delete()
         await ctx.send(file=file)
 
-    # ── Context menu ───────────────────────────────────────────────────────────
-    @discord.app_commands.context_menu(name="Quote")
+    # ── Context menu handler ─────────────────────────────────────────────────────
     async def quote_context(self, interaction: discord.Interaction, message: discord.Message):
         """Right-click/long-press any message → Apps → Quote."""
         await interaction.response.defer(ephemeral=False)
