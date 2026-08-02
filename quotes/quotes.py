@@ -1,5 +1,6 @@
 import io
 import os
+import re
 from datetime import datetime
 
 import aiohttp
@@ -37,6 +38,35 @@ _FONT_CANDIDATES = [
     "C:/Windows/Fonts/arial.ttf",
 ]
 
+_BOLD_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+]
+
+# Discord markdown we want to strip from message content for image rendering.
+# Order matters: handle code blocks first, then inline code, then the rest.
+_MARKDOWN_PATTERNS = [
+    (re.compile(r"```.*?```", re.DOTALL), ""),     # fenced code blocks
+    (re.compile(r"`[^`]*`"), ""),                   # inline code
+    (re.compile(r"\*\*\*(.+?)\*\*\*"), r"\1"),     # ***bold italic***
+    (re.compile(r"\*\*(.+?)\*\*"), r"\1"),          # **bold**
+    (re.compile(r"__(.+?)__"), r"\1"),              # __underline__
+    (re.compile(r"\*(.+?)\*"), r"\1"),              # *italic*
+    (re.compile(r"_(.+?)_"), r"\1"),                # _italic_
+    (re.compile(r"~~(.+?)~~"), r"\1"),              # ~~strikethrough~~
+    (re.compile(r"\|\|(.+?)\|\|"), r"\1"),          # ||spoiler||
+]
+
+
+def _strip_markdown(text: str) -> str:
+    for pattern, replacement in _MARKDOWN_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
 
 class Quotes(commands.Cog):
     """Turn Discord messages into shareable quote-card images."""
@@ -61,8 +91,9 @@ class Quotes(commands.Cog):
 
     # ── Font helpers ──────────────────────────────────────────────────────────
     @staticmethod
-    def _load_font(size: int) -> ImageFont.FreeTypeFont:
-        for path in _FONT_CANDIDATES:
+    def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+        candidates = _BOLD_FONT_CANDIDATES if bold else _FONT_CANDIDATES
+        for path in candidates:
             if os.path.exists(path):
                 try:
                     return ImageFont.truetype(path, size)
@@ -131,18 +162,18 @@ class Quotes(commands.Cog):
         author: discord.abc.User,
     ) -> io.BytesIO:
         display_name = author.display_name or author.name
-        username = f"@{author.name}"
+        username = f"(@{author.name})"
         created = message.created_at
         timestamp = created.strftime("%b %d, %Y")
 
-        # Clean message content
-        content = message.clean_content
+        # Clean message content (strip Discord markdown)
+        content = _strip_markdown(message.clean_content)
         if len(content) > MAX_MESSAGE_CHARS:
             content = content[: MAX_MESSAGE_CHARS - 1] + "…"
 
         fonts = {
-            "display": self._load_font(34),
-            "username": self._load_font(22),
+            "display": self._load_font(34, bold=True),
+            "username": self._load_font(24),
             "text": self._load_font(28),
             "timestamp": self._load_font(20),
         }
@@ -198,13 +229,15 @@ class Quotes(commands.Cog):
         # Header text (right of avatar, vertically centered with it)
         header_x = CARD_PADDING + AVATAR_SIZE + TEXT_GAP
         display_h = fonts["display"].size
-        username_h = fonts["username"].size
-        header_block_h = display_h + 8 + username_h
-        header_y = CARD_PADDING + (AVATAR_SIZE - header_block_h) // 2
+        # Compute inline layout: "DisplayName (@username)"
+        display_w = canvas.textlength(display_name, font=fonts["display"])
+        username_x = header_x + display_w + 10
+        baseline = fonts["display"].size - fonts["username"].size
+        header_y = CARD_PADDING + (AVATAR_SIZE - display_h) // 2
 
         canvas.text((header_x, header_y), display_name, font=fonts["display"], fill=DISPLAY_NAME_COLOR)
         canvas.text(
-            (header_x, header_y + display_h + 8),
+            (username_x, header_y + baseline),
             username,
             font=fonts["username"],
             fill=USERNAME_COLOR,
@@ -221,7 +254,7 @@ class Quotes(commands.Cog):
         footer_y = card_height - CARD_PADDING - footer_height + 4
         canvas.text(
             (CARD_PADDING, footer_y),
-            f"💬  {timestamp}",
+            timestamp,
             font=fonts["timestamp"],
             fill=TIMESTAMP_COLOR,
         )
