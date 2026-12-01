@@ -58,7 +58,12 @@ EMOJI_SIZE = 22
 JUMBO_SIZE = 48
 
 TWEMOJI_URL = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/{}.png"
-CUSTOM_EMOJI_URL = "https://cdn.discordapp.com/emojis/{}.png?size=96"
+CUSTOM_EMOJI_URL = "https://cdn.discordapp.com/emojis/{}.{}?size=96"
+
+# GIF output
+FRAME_MS = 60            # timeline step for animated quotes
+MAX_ANIM_MS = 6000       # cap one loop at 6s
+MAX_SOURCE_FRAMES = 150
 
 # Inter + DejaVu Sans Mono are bundled in data/; system fonts are a fallback.
 _FONTS = {
@@ -135,7 +140,39 @@ def _twemoji_key(e: str) -> str:
 
 def _emoji_url(key: str) -> str:
     kind, value = key.split(":", 1)
-    return TWEMOJI_URL.format(value) if kind == "tw" else CUSTOM_EMOJI_URL.format(value)
+    if kind == "tw":
+        return TWEMOJI_URL.format(value)
+    return CUSTOM_EMOJI_URL.format(value, "gif" if kind == "ca" else "png")
+
+
+Frames = List[Tuple[Image.Image, int]]  # (RGBA frame, duration ms)
+
+
+def _decode_frames(data: bytes) -> Frames:
+    """Decode a still or animated image into RGBA frames with durations."""
+    from PIL import ImageSequence
+
+    img = Image.open(io.BytesIO(data))
+    if not getattr(img, "is_animated", False):
+        return [(img.convert("RGBA"), 0)]
+    frames: Frames = []
+    for i, frame in enumerate(ImageSequence.Iterator(img)):
+        if i >= MAX_SOURCE_FRAMES:
+            break
+        frames.append((frame.convert("RGBA"), max(20, int(frame.info.get("duration", 100) or 100))))
+    return frames
+
+
+def _frame_at(frames: Frames, t: int) -> Image.Image:
+    total = sum(d for _, d in frames)
+    if len(frames) == 1 or total <= 0:
+        return frames[0][0]
+    t %= total
+    for img, d in frames:
+        if t < d:
+            return img
+        t -= d
+    return frames[-1][0]
 
 
 class MessageParser:
@@ -185,7 +222,7 @@ class MessageParser:
             if g == "code":
                 runs.append(Run("text", m["code_body"], replace(style, code=True)))
             elif g == "custom":
-                runs.append(Run("emoji", f":{m['ename']}:", style, emoji_key=f"cu:{m['eid']}"))
+                runs.append(Run("emoji", f":{m['ename']}:", style, emoji_key=f"{'ca' if m['anim'] else 'cu'}:{m['eid']}"))
             elif g == "umention":
                 runs.append(Run("mention", self._user_name(int(m["uid"])), style))
             elif g == "rmention":
@@ -363,7 +400,10 @@ class Quotes(commands.Cog):
         keys = [r.emoji_key for b in blocks for r in b.runs if r.kind == "emoji"]
         emoji_bytes = await self._emoji_images(keys) if keys else {}
 
-        avatar_bytes = await author.display_avatar.replace(size=128, static_format="png").read()
+        avatar = author.display_avatar
+        avatar_bytes = await (
+            avatar.replace(size=128, format="gif") if avatar.is_animated() else avatar.replace(size=128, static_format="png")
+        ).read()
         attachment_bytes = None
         attachment = self._image_attachment(message)
         if attachment:
@@ -456,13 +496,16 @@ class Quotes(commands.Cog):
 
     def _draw(self, message, author, blocks, emoji_bytes, avatar_bytes, attachment_bytes, tz) -> io.BytesIO:
         S = SCALE
-        emojis: Dict[str, Image.Image] = {}
+        emoji_frames: Dict[str, Frames] = {}
         for k, data in emoji_bytes.items():
             if data:
                 try:
-                    emojis[k] = Image.open(io.BytesIO(data)).convert("RGBA")
+                    emoji_frames[k] = _decode_frames(data)
                 except Exception:
                     pass
+        emojis = {k: f[0][0] for k, f in emoji_frames.items()}
+        # Animated things are drawn per-frame later: (frames, (x, y), size, mask)
+        animated: List[tuple] = []
 
         # Jumbo emoji when the message is nothing but (≤27) emoji, like Discord.
         all_runs = [r for b in blocks for r in b.runs]
@@ -517,10 +560,15 @@ class Quotes(commands.Cog):
 
         # ── Avatar (anti-aliased circle) ──
         size = 40 * S
-        av = ImageOps.fit(Image.open(io.BytesIO(avatar_bytes)).convert("RGBA"), (size, size), Image.LANCZOS)
+        av_frames = [(ImageOps.fit(f, (size, size), Image.LANCZOS), d) for f, d in _decode_frames(avatar_bytes)]
         mask = Image.new("L", (size * 4, size * 4), 0)
         ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
-        card.paste(av, (16 * S, PAD_Y * S + 2 * S), mask.resize((size, size), Image.LANCZOS))
+        av_mask = mask.resize((size, size), Image.LANCZOS)
+        av_pos = (16 * S, PAD_Y * S + 2 * S)
+        if len(av_frames) > 1:
+            animated.append((av_frames, av_pos, av_mask))
+        else:
+            card.paste(av_frames[0][0], av_pos, av_mask)
 
         # ── Header ──
         x, y = TEXT_X * S, PAD_Y * S
@@ -562,8 +610,13 @@ class Quotes(commands.Cog):
                     top, bottom = base - int(style.size * S * 0.95), base + int(style.size * S * 0.3)
                     if kind == "emoji":
                         esize = int(w - 2 * S)
-                        img = emojis[run.emoji_key].resize((esize, esize), Image.LANCZOS)
-                        card.alpha_composite(img, (int(x + S), int(y + (lh - esize) / 2)))
+                        pos = (int(x + S), int(y + (lh - esize) / 2))
+                        frames = emoji_frames[run.emoji_key]
+                        if len(frames) > 1:
+                            resized = [(f.resize((esize, esize), Image.LANCZOS), d) for f, d in frames]
+                            animated.append((resized, pos, None))
+                        else:
+                            card.alpha_composite(frames[0][0].resize((esize, esize), Image.LANCZOS), pos)
                     elif kind == "mention":
                         fg = run.color or MENTION_TEXT
                         bg = tuple(int(c * 0.15 + b * 0.85) for c, b in zip(run.color, BG)) if run.color else MENTION_BG
@@ -593,8 +646,50 @@ class Quotes(commands.Cog):
             ImageDraw.Draw(mask).rounded_rectangle((0, 0, attached.width - 1, attached.height - 1), radius=8 * S, fill=255)
             card.paste(attached, (TEXT_X * S, int(y)), mask)
 
+        return self._encode_gif(card, animated)
+
+    @staticmethod
+    def _encode_gif(card: Image.Image, animated: List[tuple]) -> io.BytesIO:
+        """Composite animated pieces onto the static card and encode as a GIF."""
         buffer = io.BytesIO()
-        card.convert("RGB").save(buffer, format="PNG", optimize=True)
+        if not animated:
+            frame = card.convert("RGB").quantize(colors=256, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+            frame.save(buffer, format="GIF", optimize=True)
+            buffer.seek(0)
+            return buffer
+
+        # Loop long enough for every animation to line up (LCM), within a cap.
+        import math
+
+        loop_ms = 1
+        for frames, _, _ in animated:
+            total = max(FRAME_MS, sum(d for _, d in frames))
+            loop_ms = loop_ms * total // math.gcd(loop_ms, total)
+            if loop_ms > MAX_ANIM_MS:
+                loop_ms = max(max(FRAME_MS, sum(d for _, d in f)) for f, _, _ in animated)
+                break
+        out = []
+        for t in range(0, loop_ms, FRAME_MS):
+            frame = card.copy()
+            for frames, pos, mask in animated:
+                img = _frame_at(frames, t)
+                if mask is not None:
+                    frame.paste(img, pos, mask)
+                else:
+                    frame.alpha_composite(img, pos)
+            out.append(frame.convert("RGB"))
+
+        # One shared palette (from the first frame plus the animated areas) avoids flicker.
+        step = max(1, len(out) // 8)
+        sample = Image.new("RGB", (card.width, card.height * len(out[::step])))
+        for i, f in enumerate(out[::step]):
+            sample.paste(f, (0, i * card.height))
+        palette_src = sample.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        frames_q = [f.quantize(palette=palette_src, dither=Image.Dither.FLOYDSTEINBERG) for f in out]
+        frames_q[0].save(
+            buffer, format="GIF", save_all=True, append_images=frames_q[1:],
+            duration=FRAME_MS, loop=0, optimize=False, disposal=1,
+        )
         buffer.seek(0)
         return buffer
 
@@ -660,7 +755,7 @@ class Quotes(commands.Cog):
                 return await ctx.send("❌ Something went wrong rendering that quote.")
         view = discord.ui.View()
         view.add_item(discord.ui.Button(label="Original message", url=message.jump_url))
-        await ctx.send(file=discord.File(buffer, filename="quote.png"), view=view)
+        await ctx.send(file=discord.File(buffer, filename="quote.gif"), view=view)
 
     # ── Context menu handler ─────────────────────────────────────────────────
     async def quote_context(self, interaction: discord.Interaction, message: discord.Message):
@@ -675,4 +770,4 @@ class Quotes(commands.Cog):
             return await interaction.followup.send("❌ Something went wrong rendering that quote.", ephemeral=True)
         view = discord.ui.View()
         view.add_item(discord.ui.Button(label="Original message", url=message.jump_url))
-        await interaction.followup.send(file=discord.File(buffer, filename="quote.png"), view=view)
+        await interaction.followup.send(file=discord.File(buffer, filename="quote.gif"), view=view)
