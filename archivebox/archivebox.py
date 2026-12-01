@@ -1,746 +1,340 @@
+from __future__ import annotations
+
 import asyncio
+import logging
+import re
+import time
+from typing import Awaitable, Callable, Optional
+
 import aiohttp
 import discord
 from discord import app_commands
-import re
-
-from redbot.core import commands, Config
+from redbot.core import Config, commands
 from redbot.core.bot import Red
+
+log = logging.getLogger("red.ariacogs.archivebox")
+
+URL_RE = re.compile(r"https?://[^\s<>|]+", re.IGNORECASE)
+DONE_STATUSES = ("sealed", "succeeded", "verified")
+POLL_TIMEOUT = 180
+POLL_INTERVAL = 5
+
+# Something that takes (embed, view) and shows it to the user — either editing a
+# prefix-command message or the original interaction response.
+Updater = Callable[[discord.Embed, Optional[discord.ui.View]], Awaitable[None]]
+
+
+class ArchiveError(Exception):
+    def __init__(self, title: str, description: str):
+        super().__init__(description)
+        self.title = title
+        self.description = description
+
+    def embed(self) -> discord.Embed:
+        return discord.Embed(title=f"❌ {self.title}", description=self.description, color=discord.Color.red())
+
+
+def _status_ok(status: Optional[str]) -> bool:
+    return (status or "").lower() in DONE_STATUSES
+
+
+def _same_url(a: str, b: str) -> bool:
+    norm = lambda u: u.strip().rstrip("/").lower().removeprefix("https://").removeprefix("http://").removeprefix("www.")
+    return norm(a) == norm(b)
+
+
+def _extract_items(data) -> list:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("items", "results", "result", "data", "snapshots"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return val
+            if isinstance(val, dict):
+                return [val]
+        return [data]
+    return []
+
+
+def _progress_embed(text: str) -> discord.Embed:
+    return discord.Embed(title="📦 Archiving…", description=text, color=discord.Color.orange())
 
 
 class ArchiveBox(commands.Cog):
-    """Submit URLs to ArchiveBox for archiving."""
+    """Archive web pages with a self-hosted ArchiveBox instance."""
 
     def __init__(self, bot: Red):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=9876543210, force_registration=True)
+        self.config.register_global(base_url="https://archive.fluffynet.dev")
+        self.session: Optional[aiohttp.ClientSession] = None
+        self._in_flight: set = set()
 
-        default_global = {
-            "base_url": "https://archive.fluffynet.dev"
-        }
+    async def cog_load(self):
+        self.session = aiohttp.ClientSession(headers={"User-Agent": "AriaCogs-ArchiveBox/2.0"})
 
-        self.config.register_global(**default_global)
+    async def cog_unload(self):
+        if self.session:
+            await self.session.close()
 
-    # ── Helpers ──
+    async def red_delete_data_for_user(self, **kwargs):
+        return  # nothing stored about users
 
-    async def _get_api_key(self) -> str | None:
-        """Retrieve the ArchiveBox API key from Red's shared API tokens."""
-        tokens = await self.bot.get_shared_api_tokens("archivebox")
-        return tokens.get("api_key")
+    # ── API ──────────────────────────────────────────────────────────────────
 
-    def _get_headers(self, api_key: str) -> dict:
-        """Build the Authorization headers for ArchiveBox API requests."""
-        return {
-            "X-ArchiveBox-API-Key": api_key,
-            "Content-Type": "application/json",
-            "Accept": "application/json"
-        }
+    async def _settings(self) -> tuple:
+        key = (await self.bot.get_shared_api_tokens("archivebox")).get("api_key")
+        if not key:
+            raise ArchiveError(
+                "API key not configured",
+                "The bot owner needs to run `set api archivebox api_key,<your_api_key>` (with the bot's prefix).",
+            )
+        return key, (await self.config.base_url()).rstrip("/")
 
-    def _normalize_url(self, url: str) -> str:
-        """Strip Discord angle brackets and whitespace from URLs."""
-        return url.strip("<> \t\n")
+    @staticmethod
+    def _headers(key: str) -> dict:
+        return {"X-ArchiveBox-API-Key": key, "Accept": "application/json"}
 
-    def _is_valid_url(self, url: str) -> bool:
-        """Basic URL validation."""
-        return bool(re.match(r"^https?://", url, re.IGNORECASE))
+    async def _request(self, method: str, url: str, key: str, *, timeout: int = 15, **kwargs):
+        try:
+            async with self.session.request(
+                method, url, headers=self._headers(key), timeout=aiohttp.ClientTimeout(total=timeout), **kwargs
+            ) as resp:
+                if resp.status in (401, 403):
+                    raise ArchiveError("Authentication failed", "The configured API key is invalid or was revoked.")
+                if resp.status == 429:
+                    raise ArchiveError("Rate limited", "ArchiveBox is rate-limiting requests. Try again later.")
+                if resp.status >= 500:
+                    raise ArchiveError("ArchiveBox server error", f"The server returned HTTP {resp.status}.")
+                if resp.status != 200:
+                    text = (await resp.text())[:800]
+                    raise ArchiveError(f"ArchiveBox error (HTTP {resp.status})", f"```\n{text}\n```")
+                try:
+                    return await resp.json(content_type=None)
+                except ValueError:
+                    raise ArchiveError("Invalid response", "ArchiveBox returned something that isn't JSON.")
+        except aiohttp.ClientConnectorError:
+            raise ArchiveError("Connection failed", f"Couldn't connect to ArchiveBox at `{url.split('/api')[0]}`.")
+        except asyncio.TimeoutError:
+            raise ArchiveError("Timed out", "ArchiveBox didn't respond in time — it may be busy.")
 
-    def _urls_match(self, url1: str, url2: str) -> bool:
-        """Compare two URLs loosely (strip trailing slashes)."""
-        return url1.rstrip("/") == url2.rstrip("/")
-
-    def _status_ok(self, status: str | None) -> bool:
-        """Check if an ArchiveBox status means the snapshot is complete."""
-        return status in ("sealed", "succeeded", "verified")
-
-    def _format_tags(self, tags) -> str:
-        """Normalise tags (list or string) to a comma-separated string."""
-        if isinstance(tags, list):
-            return ", ".join(str(t) for t in tags)
-        return str(tags) if tags else ""
-
-    def _build_archive_link(self, base_url: str, snapshot: dict) -> str:
-        """Build a browsable archive link from a snapshot dict."""
-        timestamp = snapshot.get("timestamp")
-        if timestamp:
-            return f"{base_url.rstrip('/')}/archive/{timestamp}"
-        archive_path = snapshot.get("archive_path")
-        if archive_path:
-            return f"{base_url.rstrip('/')}/{archive_path}"
-        return base_url
-
-    def _build_screenshot_url(self, base_url: str, snapshot: dict) -> str | None:
-        """Build the screenshot URL for a snapshot."""
-        snapshot_id = snapshot.get("id")
-        if snapshot_id:
-            return f"{base_url.rstrip('/')}/snapshot/{snapshot_id}/screenshot/screenshot.png"
+    async def _find_snapshot(self, key: str, base: str, target: str) -> Optional[dict]:
+        try:
+            data = await self._request(
+                "GET", f"{base}/api/v1/core/snapshots", key,
+                params={"url": target, "with_archiveresults": "false", "limit": 50},
+            )
+        except ArchiveError as e:
+            log.debug("Snapshot lookup failed: %s", e.description)
+            return None
+        for snap in _extract_items(data):
+            if isinstance(snap, dict) and _same_url(snap.get("url", ""), target):
+                if _status_ok(snap.get("status")) and snap.get("timestamp"):
+                    return snap
         return None
 
-    async def _check_url_exists(self, session: aiohttp.ClientSession, url: str) -> bool:
-        """Check if a URL returns HTTP 200 via HEAD request."""
+    async def _screenshot_url(self, base: str, snap: dict) -> Optional[str]:
+        if not snap.get("id"):
+            return None
+        url = f"{base}/snapshot/{snap['id']}/screenshot/screenshot.png"
         try:
-            async with session.head(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                return resp.status == 200
-        except Exception:
-            return False
+            async with self.session.head(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                return url if resp.status == 200 else None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
 
-    def _build_archive_view(self, base_url: str, snapshot: dict, screenshot_url: str | None = None) -> discord.ui.View:
-        """Build a View with link buttons for the snapshot."""
-        view = discord.ui.View()
-
-        archive_link = self._build_archive_link(base_url, snapshot)
-        view.add_item(discord.ui.Button(label="View Snapshot", url=archive_link, emoji="🌐"))
-
-        if screenshot_url:
-            view.add_item(discord.ui.Button(label="Screenshot", url=screenshot_url, emoji="📸"))
-
-        return view
-
-    def _build_success_embed(
-        self,
-        snapshot: dict,
-        base_url: str,
-        original_url: str,
-        *,
-        already_archived: bool = False,
-        image_url: str | None = None
-    ) -> discord.Embed:
-        """Build the embed shown when a snapshot is ready."""
-        archive_link = self._build_archive_link(base_url, snapshot)
-        title = snapshot.get("title")
-        archived_url = snapshot.get("url", original_url)
-        status = snapshot.get("status", "unknown")
-        tags = self._format_tags(snapshot.get("tags"))
-
-        color = discord.Color.green() if self._status_ok(status) else discord.Color.blurple()
-        header = "📦 Already Archived" if already_archived else "📦 URL Archived"
-        desc = (
-            "This URL was already in ArchiveBox — no duplicate was created."
-            if already_archived else None
-        )
+    async def _result(self, base: str, snap: dict, original: str, *, existing: bool):
+        link = f"{base}/archive/{snap['timestamp']}" if snap.get("timestamp") else f"{base}/{snap.get('archive_path', '')}"
+        shot = await self._screenshot_url(base, snap)
+        status = snap.get("status") or "unknown"
+        tags = snap.get("tags")
+        if isinstance(tags, list):
+            tags = ", ".join(str(t) for t in tags)
 
         embed = discord.Embed(
-            title=header,
-            description=desc,
-            url=archive_link,
-            color=color,
-            timestamp=discord.utils.utcnow()
+            title="📦 Already archived" if existing else "📦 Archived",
+            description="This URL was already in ArchiveBox — no duplicate was created." if existing else None,
+            url=link,
+            color=discord.Color.green() if _status_ok(status) else discord.Color.blurple(),
+            timestamp=discord.utils.utcnow(),
         )
-        embed.add_field(name="Original URL", value=archived_url[:1024], inline=False)
-        embed.add_field(name="Archive Link", value=f"[View Snapshot]({archive_link})", inline=False)
-        embed.add_field(name="Title", value=title[:1024] if title else "N/A", inline=False)
+        embed.add_field(name="Title", value=(snap.get("title") or "N/A")[:1024], inline=False)
+        embed.add_field(name="Original URL", value=snap.get("url", original)[:1024], inline=False)
         if tags:
-            embed.add_field(name="Tags", value=tags[:1024], inline=False)
-        if image_url:
-            embed.set_image(url=image_url)
+            embed.add_field(name="Tags", value=str(tags)[:1024], inline=False)
+        if shot:
+            embed.set_image(url=shot)
         embed.set_footer(text=f"Status: {status.capitalize()}")
-        return embed
 
-    def _extract_items(self, data) -> list:
-        """Extract the items list from an ArchiveBox paginated response."""
-        if isinstance(data, dict) and "items" in data and isinstance(data["items"], list):
-            return data["items"]
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            for key in ("results", "result", "data", "snapshots"):
-                if key in data:
-                    val = data[key]
-                    if isinstance(val, list):
-                        return val
-                    if isinstance(val, dict):
-                        return [val]
-            return [data]
-        return []
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="View snapshot", url=link, emoji="🌐"))
+        if shot:
+            view.add_item(discord.ui.Button(label="Screenshot", url=shot, emoji="📸"))
+        return embed, view
 
-    async def _find_snapshot(
-        self,
-        session: aiohttp.ClientSession,
-        api_key: str,
-        base_url: str,
-        target_url: str
-    ) -> dict | None:
-        """Search ArchiveBox for an existing, complete snapshot of target_url."""
-        endpoint = f"{base_url.rstrip('/')}/api/v1/core/snapshots"
-        headers = self._get_headers(api_key)
+    async def _archive(self, url: str, update: Updater):
+        """The whole archive flow, independent of prefix vs slash."""
+        key, base = await self._settings()
+        await update(_progress_embed(f"Checking ArchiveBox for <{url}>…"), None)
 
+        existing = await self._find_snapshot(key, base, url)
+        if existing:
+            return await update(*await self._result(base, existing, url, existing=True))
+
+        await update(_progress_embed(f"Submitting <{url}>…"), None)
+        data = await self._request(
+            "POST", f"{base}/api/v1/cli/add", key, timeout=30, json={"urls": [url], "depth": 0, "max_urls": 0}
+        )
+        snap = next((s for s in _extract_items(data) if isinstance(s, dict)), None)
+        if snap and snap.get("timestamp") and _status_ok(snap.get("status")):
+            return await update(*await self._result(base, snap, url, existing=False))
+
+        start = time.monotonic()
+        while time.monotonic() - start < POLL_TIMEOUT:
+            await asyncio.sleep(POLL_INTERVAL)
+            snap = await self._find_snapshot(key, base, url)
+            if snap:
+                return await update(*await self._result(base, snap, url, existing=False))
+            elapsed = int(time.monotonic() - start)
+            try:
+                await update(_progress_embed(f"Submitted <{url}>\n⏳ Waiting for the snapshot… ({elapsed}s)"), None)
+            except discord.HTTPException:
+                pass
+
+        embed = discord.Embed(
+            title="📦 Queued for archiving",
+            description=f"<{url}> was submitted and is still being processed.\nCheck [ArchiveBox]({base}) later.",
+            color=discord.Color.orange(),
+        )
+        await update(embed, None)
+
+    async def _run(self, url: str, update: Updater):
+        url = url.strip("<> \t\n")
+        if not URL_RE.fullmatch(url):
+            raise ArchiveError("Invalid URL", "URLs must start with `http://` or `https://`.")
+        if url in self._in_flight:
+            raise ArchiveError("Already in progress", "That URL is already being archived.")
+        self._in_flight.add(url)
         try:
-            async with session.get(
-                endpoint,
-                headers=headers,
-                params={
-                    "url": target_url,
-                    "with_archiveresults": "false",
-                    "limit": 200,
-                    "offset": 0,
-                    "page": 0
-                },
-                timeout=aiohttp.ClientTimeout(total=15)
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    for snapshot in self._extract_items(data):
-                        if isinstance(snapshot, dict):
-                            snap_url = snapshot.get("url", "")
-                            if self._urls_match(snap_url, target_url):
-                                status = snapshot.get("status", "")
-                                if self._status_ok(status) and snapshot.get("timestamp"):
-                                    return snapshot
-        except Exception:
-            pass
+            await self._archive(url, update)
+        finally:
+            self._in_flight.discard(url)
 
-        return None
-
-    async def _poll_for_snapshot(
-        self,
-        session: aiohttp.ClientSession,
-        api_key: str,
-        base_url: str,
-        target_url: str,
-        pending_msg: discord.Message,
-        max_wait: int = 180,
-        interval: int = 5
-    ) -> dict | None:
-        """Poll ArchiveBox until the snapshot is ready or we time out."""
-        start_time = discord.utils.utcnow()
-
-        while (discord.utils.utcnow() - start_time).total_seconds() < max_wait:
-            await asyncio.sleep(interval)
-
-            snapshot = await self._find_snapshot(session, api_key, base_url, target_url)
-            if snapshot and snapshot.get("timestamp"):
-                return snapshot
-
-            elapsed = int((discord.utils.utcnow() - start_time).total_seconds())
-            try:
-                embed = discord.Embed(
-                    title="📦 Archiving...",
-                    description=(
-                        f"Submitting `{target_url}` to ArchiveBox...\n"
-                        f"⏳ Waiting for snapshot to be generated... ({elapsed}s)"
-                    ),
-                    color=discord.Color.orange()
-                )
-                await pending_msg.edit(embed=embed)
-            except Exception:
-                pass
-
-        return None
-
-    async def _slash_poll_for_snapshot(
-        self,
-        session: aiohttp.ClientSession,
-        api_key: str,
-        base_url: str,
-        target_url: str,
-        interaction: discord.Interaction,
-        max_wait: int = 180,
-        interval: int = 5
-    ) -> dict | None:
-        """Poll ArchiveBox until the snapshot is ready, editing the deferred interaction."""
-        start_time = discord.utils.utcnow()
-
-        while (discord.utils.utcnow() - start_time).total_seconds() < max_wait:
-            await asyncio.sleep(interval)
-
-            snapshot = await self._find_snapshot(session, api_key, base_url, target_url)
-            if snapshot and snapshot.get("timestamp"):
-                return snapshot
-
-            elapsed = int((discord.utils.utcnow() - start_time).total_seconds())
-            try:
-                embed = discord.Embed(
-                    title="📦 Archiving...",
-                    description=(
-                        f"Submitting `{target_url}` to ArchiveBox...\n"
-                        f"⏳ Waiting for snapshot to be generated... ({elapsed}s)"
-                    ),
-                    color=discord.Color.orange()
-                )
-                await interaction.edit_original_response(embed=embed)
-            except Exception:
-                pass
-
-        return None
-
-    # ── Prefix commands ──
+    # ── Prefix commands ──────────────────────────────────────────────────────
 
     @commands.command(name="archive")
     @commands.mod_or_permissions(manage_messages=True)
-    async def archive(self, ctx: commands.Context, url: str):
-        """Submit a URL to ArchiveBox for archiving."""
-        api_key = await self._get_api_key()
-        base_url = await self.config.base_url()
+    async def archive(self, ctx: commands.Context, url: Optional[str] = None):
+        """Archive a URL with ArchiveBox.
 
-        if not api_key:
-            embed = discord.Embed(
-                title="❌ API Key Not Configured",
-                description=(
-                    "This bot doesn't have an ArchiveBox API key set.\n\n"
-                    "Ask the bot owner to run:\n"
-                    f"```\n{ctx.clean_prefix}set api archivebox api_key,<your_api_key>\n```"
-                ),
-                color=discord.Color.red()
-            )
-            return await ctx.send(embed=embed)
+        Give a URL, or reply to a message that contains one.
+        """
+        if url is None and ctx.message.reference and isinstance(ctx.message.reference.resolved, discord.Message):
+            found = URL_RE.search(ctx.message.reference.resolved.content)
+            url = found.group(0) if found else None
+        if url is None:
+            return await ctx.send_help()
 
-        url = self._normalize_url(url)
+        msg: Optional[discord.Message] = None
 
-        if not self._is_valid_url(url):
-            return await ctx.send("❌ Invalid URL. Must start with `http://` or `https://`.")
+        async def update(embed, view):
+            nonlocal msg
+            kwargs = {"embed": embed}
+            if view is not None:
+                kwargs["view"] = view
+            if msg is None:
+                msg = await ctx.send(**kwargs)
+            else:
+                await msg.edit(**kwargs)
 
-        pending_embed = discord.Embed(
-            title="📦 Archiving...",
-            description=f"Checking ArchiveBox for `{url}`...",
-            color=discord.Color.orange()
-        )
-        pending_msg = await ctx.send(embed=pending_embed)
-
-        async with aiohttp.ClientSession() as session:
-            existing = await self._find_snapshot(session, api_key, base_url, url)
-            if existing:
-                screenshot_url = self._build_screenshot_url(base_url, existing)
-                has_screenshot = await self._check_url_exists(session, screenshot_url) if screenshot_url else False
-                embed = self._build_success_embed(
-                    existing, base_url, url,
-                    already_archived=True,
-                    image_url=screenshot_url if has_screenshot else None
-                )
-                view = self._build_archive_view(base_url, existing, screenshot_url if has_screenshot else None)
-                await pending_msg.edit(embed=embed, view=view)
-                return
-
-            await pending_msg.edit(embed=discord.Embed(
-                title="📦 Archiving...",
-                description=f"Submitting `{url}` to ArchiveBox...",
-                color=discord.Color.orange()
-            ))
-
-            endpoint = f"{base_url.rstrip('/')}/api/v1/cli/add"
-            payload = {"urls": [url], "depth": 0, "max_urls": 0}
-
-            try:
-                async with session.post(
-                    endpoint,
-                    headers=self._get_headers(api_key),
-                    json=payload,
-                    timeout=aiohttp.ClientTimeout(total=30)
-                ) as resp:
-                    text = await resp.text()
-
-                    if resp.status in (401, 403):
-                        await pending_msg.edit(embed=discord.Embed(
-                            title="❌ Authentication Failed",
-                            description="The configured API key is invalid or has been revoked.",
-                            color=discord.Color.red()
-                        ))
-                        return
-
-                    if resp.status == 429:
-                        await pending_msg.edit(embed=discord.Embed(
-                            title="❌ Rate Limited",
-                            description="ArchiveBox is rate-limiting requests. Please try again later.",
-                            color=discord.Color.red()
-                        ))
-                        return
-
-                    if resp.status >= 500:
-                        await pending_msg.edit(embed=discord.Embed(
-                            title="❌ ArchiveBox Server Error",
-                            description=f"The ArchiveBox server returned HTTP {resp.status}. Please try again later.",
-                            color=discord.Color.red()
-                        ))
-                        return
-
-                    if resp.status != 200:
-                        await pending_msg.edit(embed=discord.Embed(
-                            title=f"❌ ArchiveBox Error (HTTP {resp.status})",
-                            description=f"```\n{text[:1000]}\n```",
-                            color=discord.Color.red()
-                        ))
-                        return
-
-                    try:
-                        data = await resp.json()
-                    except Exception:
-                        await pending_msg.edit(embed=discord.Embed(
-                            title="❌ Invalid Response",
-                            description="ArchiveBox returned an unexpected response format.",
-                            color=discord.Color.red()
-                        ))
-                        return
-
-            except aiohttp.ClientConnectorError:
-                await pending_msg.edit(embed=discord.Embed(
-                    title="❌ Connection Failed",
-                    description=f"Could not connect to ArchiveBox at `{base_url}`.",
-                    color=discord.Color.red()
-                ))
-                return
-            except aiohttp.ServerTimeoutError:
-                await pending_msg.edit(embed=discord.Embed(
-                    title="❌ Request Timed Out",
-                    description="ArchiveBox did not respond in time. It may be busy archiving.",
-                    color=discord.Color.red()
-                ))
-                return
-            except Exception as e:
-                await pending_msg.edit(embed=discord.Embed(
-                    title="❌ Unexpected Error",
-                    description=f"```\n{type(e).__name__}: {e}\n```",
-                    color=discord.Color.red()
-                ))
-                return
-
-            snapshot = None
-            for snap in self._extract_items(data):
-                if isinstance(snap, dict):
-                    snapshot = snap
-                    break
-
-            if snapshot and snapshot.get("timestamp") and self._status_ok(snapshot.get("status")):
-                screenshot_url = self._build_screenshot_url(base_url, snapshot)
-                has_screenshot = await self._check_url_exists(session, screenshot_url) if screenshot_url else False
-                embed = self._build_success_embed(
-                    snapshot, base_url, url,
-                    image_url=screenshot_url if has_screenshot else None
-                )
-                view = self._build_archive_view(base_url, snapshot, screenshot_url if has_screenshot else None)
-                await pending_msg.edit(embed=embed, view=view)
-                return
-
-            snapshot = await self._poll_for_snapshot(
-                session, api_key, base_url, url, pending_msg
-            )
-
-            if snapshot:
-                screenshot_url = self._build_screenshot_url(base_url, snapshot)
-                has_screenshot = await self._check_url_exists(session, screenshot_url) if screenshot_url else False
-                embed = self._build_success_embed(
-                    snapshot, base_url, url,
-                    image_url=screenshot_url if has_screenshot else None
-                )
-                view = self._build_archive_view(base_url, snapshot, screenshot_url if has_screenshot else None)
-                await pending_msg.edit(embed=embed, view=view)
-                return
-
-            embed = discord.Embed(
-                title="📦 Queued for Archiving",
-                description=(
-                    f"`{url}` has been submitted to ArchiveBox.\n\n"
-                    f"The snapshot is still being generated in the background. "
-                    f"You can check the archive later at:\n"
-                    f"[ArchiveBox]({base_url})"
-                ),
-                color=discord.Color.orange(),
-                timestamp=discord.utils.utcnow()
-            )
-            embed.add_field(name="Original URL", value=url[:1024], inline=False)
-            await pending_msg.edit(embed=embed)
-
-    @commands.group(name="archiveset")
-    @commands.admin_or_permissions(manage_guild=True)
-    async def archiveset(self, ctx: commands.Context):
-        """Configure ArchiveBox settings."""
-        pass
-
-    @archiveset.command(name="url")
-    async def archiveset_url(self, ctx: commands.Context, url: str):
-        """Set the ArchiveBox server base URL."""
-        url = self._normalize_url(url)
-        if not self._is_valid_url(url):
-            return await ctx.send("❌ Invalid URL. Must start with `http://` or `https://`.")
-        await self.config.base_url.set(url.rstrip("/"))
-        await ctx.send(f"✅ ArchiveBox base URL set to `{url}`.")
-
-    @archiveset.command(name="show")
-    async def archiveset_show(self, ctx: commands.Context):
-        """Show current ArchiveBox configuration."""
-        api_key = await self._get_api_key()
-        base_url = await self.config.base_url()
-
-        key_display = "✅ Configured" if api_key else "❌ Not set"
-
-        embed = discord.Embed(
-            title="⚙️ ArchiveBox Configuration",
-            color=await ctx.embed_color()
-        )
-        embed.add_field(name="Base URL", value=base_url, inline=False)
-        embed.add_field(name="API Key", value=key_display, inline=False)
-        embed.add_field(
-            name="How to set API key",
-            value=f"Run `{ctx.clean_prefix}set api archivebox api_key,<your_api_key>` (bot owner only)",
-            inline=False
-        )
-        await ctx.send(embed=embed)
+        try:
+            await self._run(url, update)
+        except ArchiveError as e:
+            await update(e.embed(), None)
+        except Exception:
+            log.exception("Unexpected error archiving %s", url)
+            await update(ArchiveError("Unexpected error", "Check the bot logs for details.").embed(), None)
 
     @commands.command(name="archivestatus")
     @commands.mod_or_permissions(manage_messages=True)
     async def archivestatus(self, ctx: commands.Context):
-        """Check if ArchiveBox is reachable and the API key is valid."""
-        api_key = await self._get_api_key()
-        base_url = await self.config.base_url()
-
-        if not api_key:
-            return await ctx.send(
-                f"❌ No API key configured. Use `{ctx.clean_prefix}set api archivebox api_key,<key>` to set one."
-            )
-
-        endpoint = f"{base_url.rstrip('/')}/api/v1/core/snapshots"
-
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    endpoint,
-                    headers=self._get_headers(api_key),
-                    params={"limit": 1, "offset": 0},
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    if resp.status == 200:
-                        embed = discord.Embed(
-                            title="✅ ArchiveBox is Online",
-                            description=f"Successfully connected to `{base_url}`.",
-                            color=discord.Color.green()
-                        )
-                    elif resp.status in (401, 403):
-                        embed = discord.Embed(
-                            title="❌ Invalid API Key",
-                            description="The server rejected the API key.",
-                            color=discord.Color.red()
-                        )
-                    else:
-                        embed = discord.Embed(
-                            title=f"⚠️ ArchiveBox returned HTTP {resp.status}",
-                            description="The server responded but with an unexpected status.",
-                            color=discord.Color.orange()
-                        )
-        except aiohttp.ClientConnectorError:
-            embed = discord.Embed(
-                title="❌ Connection Failed",
-                description=f"Could not reach ArchiveBox at `{base_url}`.",
-                color=discord.Color.red()
-            )
-        except Exception as e:
-            embed = discord.Embed(
-                title="❌ Error",
-                description=f"```\n{type(e).__name__}: {e}\n```",
-                color=discord.Color.red()
-            )
-
+        """Check that ArchiveBox is reachable and the API key works."""
+        async with ctx.typing():
+            embed = await self._status_embed()
         await ctx.send(embed=embed)
 
-    # ── Slash commands ──
+    async def _status_embed(self) -> discord.Embed:
+        try:
+            key, base = await self._settings()
+            start = time.monotonic()
+            await self._request("GET", f"{base}/api/v1/core/snapshots", key, timeout=10, params={"limit": 1})
+            ms = int((time.monotonic() - start) * 1000)
+            return discord.Embed(
+                title="✅ ArchiveBox is online",
+                description=f"Connected to `{base}` in {ms} ms.",
+                color=discord.Color.green(),
+            )
+        except ArchiveError as e:
+            return e.embed()
 
-    @app_commands.command(name="archive", description="Submit a URL to ArchiveBox for archiving")
+    @commands.is_owner()
+    @commands.group(name="archiveset")
+    async def archiveset(self, ctx: commands.Context):
+        """Configure ArchiveBox (bot owner only)."""
+
+    @archiveset.command(name="url")
+    async def archiveset_url(self, ctx: commands.Context, url: str):
+        """Set the ArchiveBox server URL."""
+        url = url.strip("<> ").rstrip("/")
+        if not URL_RE.fullmatch(url):
+            return await ctx.send("❌ URLs must start with `http://` or `https://`.")
+        await self.config.base_url.set(url)
+        await ctx.send(f"✅ ArchiveBox URL set to `{url}`.")
+
+    @archiveset.command(name="show")
+    async def archiveset_show(self, ctx: commands.Context):
+        """Show the current configuration."""
+        key = (await self.bot.get_shared_api_tokens("archivebox")).get("api_key")
+        embed = discord.Embed(title="⚙️ ArchiveBox", color=await ctx.embed_color())
+        embed.add_field(name="Server", value=await self.config.base_url(), inline=False)
+        embed.add_field(name="API key", value="✅ Set" if key else f"❌ Not set — `{ctx.clean_prefix}set api archivebox api_key,<key>`", inline=False)
+        await ctx.send(embed=embed)
+
+    # ── Slash commands ───────────────────────────────────────────────────────
+
+    async def _slash(self, interaction: discord.Interaction, url: str):
+        await interaction.response.defer(thinking=True)
+
+        async def update(embed, view):
+            kwargs = {"embed": embed}
+            if view is not None:
+                kwargs["view"] = view
+            await interaction.edit_original_response(**kwargs)
+
+        try:
+            await self._run(url, update)
+        except ArchiveError as e:
+            await update(e.embed(), None)
+        except Exception:
+            log.exception("Unexpected error archiving %s", url)
+            await update(ArchiveError("Unexpected error", "Check the bot logs for details.").embed(), None)
+
+    @app_commands.command(name="archive", description="Archive a URL with ArchiveBox")
     @app_commands.default_permissions(manage_messages=True)
     @app_commands.describe(url="The URL to archive")
     async def slash_archive(self, interaction: discord.Interaction, url: str):
-        """Slash command: submit a URL to ArchiveBox."""
-        api_key = await self._get_api_key()
-        base_url = await self.config.base_url()
+        await self._slash(interaction, url)
 
-        if not api_key:
-            return await interaction.response.send_message(
-                embed=discord.Embed(
-                    title="❌ API Key Not Configured",
-                    description=(
-                        "This bot doesn't have an ArchiveBox API key set.\n\n"
-                        "Ask the bot owner to run:\n"
-                        "```\n/set api archivebox api_key,<your_api_key>\n```"
-                    ),
-                    color=discord.Color.red()
-                ),
-                ephemeral=True
-            )
-
-        url = self._normalize_url(url)
-
-        if not self._is_valid_url(url):
-            return await interaction.response.send_message(
-                "❌ Invalid URL. Must start with `http://` or `https://`.",
-                ephemeral=True
-            )
-
-        await interaction.response.defer(thinking=True)
-
-        async with aiohttp.ClientSession() as session:
-            existing = await self._find_snapshot(session, api_key, base_url, url)
-            if existing:
-                screenshot_url = self._build_screenshot_url(base_url, existing)
-                has_screenshot = await self._check_url_exists(session, screenshot_url) if screenshot_url else False
-                embed = self._build_success_embed(
-                    existing, base_url, url,
-                    already_archived=True,
-                    image_url=screenshot_url if has_screenshot else None
-                )
-                view = self._build_archive_view(base_url, existing, screenshot_url if has_screenshot else None)
-                return await interaction.edit_original_response(embed=embed, view=view)
-
-            endpoint = f"{base_url.rstrip('/')}/api/v1/cli/add"
-            payload = {"urls": [url], "depth": 0, "max_urls": 0}
-
-            try:
-                async with session.post(
-                    endpoint,
-                    headers=self._get_headers(api_key),
-                    json=payload,
-                    timeout=aiohttp.ClientTimeout(total=30)
-                ) as resp:
-                    text = await resp.text()
-
-                    if resp.status in (401, 403):
-                        return await interaction.edit_original_response(embed=discord.Embed(
-                            title="❌ Authentication Failed",
-                            description="The configured API key is invalid or has been revoked.",
-                            color=discord.Color.red()
-                        ))
-
-                    if resp.status == 429:
-                        return await interaction.edit_original_response(embed=discord.Embed(
-                            title="❌ Rate Limited",
-                            description="ArchiveBox is rate-limiting requests. Please try again later.",
-                            color=discord.Color.red()
-                        ))
-
-                    if resp.status >= 500:
-                        return await interaction.edit_original_response(embed=discord.Embed(
-                            title="❌ ArchiveBox Server Error",
-                            description=f"The ArchiveBox server returned HTTP {resp.status}. Please try again later.",
-                            color=discord.Color.red()
-                        ))
-
-                    if resp.status != 200:
-                        return await interaction.edit_original_response(embed=discord.Embed(
-                            title=f"❌ ArchiveBox Error (HTTP {resp.status})",
-                            description=f"```\n{text[:1000]}\n```",
-                            color=discord.Color.red()
-                        ))
-
-                    try:
-                        data = await resp.json()
-                    except Exception:
-                        return await interaction.edit_original_response(embed=discord.Embed(
-                            title="❌ Invalid Response",
-                            description="ArchiveBox returned an unexpected response format.",
-                            color=discord.Color.red()
-                        ))
-
-            except aiohttp.ClientConnectorError:
-                return await interaction.edit_original_response(embed=discord.Embed(
-                    title="❌ Connection Failed",
-                    description=f"Could not connect to ArchiveBox at `{base_url}`.",
-                    color=discord.Color.red()
-                ))
-            except aiohttp.ServerTimeoutError:
-                return await interaction.edit_original_response(embed=discord.Embed(
-                    title="❌ Request Timed Out",
-                    description="ArchiveBox did not respond in time. It may be busy archiving.",
-                    color=discord.Color.red()
-                ))
-            except Exception as e:
-                return await interaction.edit_original_response(embed=discord.Embed(
-                    title="❌ Unexpected Error",
-                    description=f"```\n{type(e).__name__}: {e}\n```",
-                    color=discord.Color.red()
-                ))
-
-            snapshot = None
-            for snap in self._extract_items(data):
-                if isinstance(snap, dict):
-                    snapshot = snap
-                    break
-
-            if snapshot and snapshot.get("timestamp") and self._status_ok(snapshot.get("status")):
-                screenshot_url = self._build_screenshot_url(base_url, snapshot)
-                has_screenshot = await self._check_url_exists(session, screenshot_url) if screenshot_url else False
-                embed = self._build_success_embed(
-                    snapshot, base_url, url,
-                    image_url=screenshot_url if has_screenshot else None
-                )
-                view = self._build_archive_view(base_url, snapshot, screenshot_url if has_screenshot else None)
-                return await interaction.edit_original_response(embed=embed, view=view)
-
-            snapshot = await self._slash_poll_for_snapshot(
-                session, api_key, base_url, url, interaction
-            )
-
-            if snapshot:
-                screenshot_url = self._build_screenshot_url(base_url, snapshot)
-                has_screenshot = await self._check_url_exists(session, screenshot_url) if screenshot_url else False
-                embed = self._build_success_embed(
-                    snapshot, base_url, url,
-                    image_url=screenshot_url if has_screenshot else None
-                )
-                view = self._build_archive_view(base_url, snapshot, screenshot_url if has_screenshot else None)
-                return await interaction.edit_original_response(embed=embed, view=view)
-
-            embed = discord.Embed(
-                title="📦 Queued for Archiving",
-                description=(
-                    f"`{url}` has been submitted to ArchiveBox.\n\n"
-                    f"The snapshot is still being generated in the background. "
-                    f"You can check the archive later at:\n"
-                    f"[ArchiveBox]({base_url})"
-                ),
-                color=discord.Color.orange(),
-                timestamp=discord.utils.utcnow()
-            )
-            embed.add_field(name="Original URL", value=url[:1024], inline=False)
-            await interaction.edit_original_response(embed=embed)
-
-    @app_commands.command(name="archivestatus", description="Check if ArchiveBox is online and the API key is valid")
+    @app_commands.command(name="archivestatus", description="Check that ArchiveBox is online")
     @app_commands.default_permissions(manage_messages=True)
     async def slash_archivestatus(self, interaction: discord.Interaction):
-        """Slash command: check ArchiveBox status."""
-        api_key = await self._get_api_key()
-        base_url = await self.config.base_url()
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        await interaction.followup.send(embed=await self._status_embed(), ephemeral=True)
 
-        if not api_key:
-            return await interaction.response.send_message(
-                "❌ No API key configured. Use `/set api archivebox api_key,<key>` to set one.",
-                ephemeral=True
-            )
-
-        await interaction.response.defer(thinking=True)
-
-        endpoint = f"{base_url.rstrip('/')}/api/v1/core/snapshots"
-
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    endpoint,
-                    headers=self._get_headers(api_key),
-                    params={"limit": 1, "offset": 0},
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    if resp.status == 200:
-                        embed = discord.Embed(
-                            title="✅ ArchiveBox is Online",
-                            description=f"Successfully connected to `{base_url}`.",
-                            color=discord.Color.green()
-                        )
-                    elif resp.status in (401, 403):
-                        embed = discord.Embed(
-                            title="❌ Invalid API Key",
-                            description="The server rejected the API key.",
-                            color=discord.Color.red()
-                        )
-                    else:
-                        embed = discord.Embed(
-                            title=f"⚠️ ArchiveBox returned HTTP {resp.status}",
-                            description="The server responded but with an unexpected status.",
-                            color=discord.Color.orange()
-                        )
-        except aiohttp.ClientConnectorError:
-            embed = discord.Embed(
-                title="❌ Connection Failed",
-                description=f"Could not reach ArchiveBox at `{base_url}`.",
-                color=discord.Color.red()
-            )
-        except Exception as e:
-            embed = discord.Embed(
-                title="❌ Error",
-                description=f"```\n{type(e).__name__}: {e}\n```",
-                color=discord.Color.red()
-            )
-
-        await interaction.edit_original_response(embed=embed)
+    async def archive_context(self, interaction: discord.Interaction, message: discord.Message):
+        """Message context menu: archive the first link in a message."""
+        found = URL_RE.search(message.content)
+        if not found:
+            return await interaction.response.send_message("❌ That message has no links.", ephemeral=True)
+        await self._slash(interaction, found.group(0))

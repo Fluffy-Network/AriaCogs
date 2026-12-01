@@ -1,1 +1,27 @@
 # AriaCogs
+
+Utility cogs for [Red-DiscordBot](https://github.com/Cog-Creators/Red-DiscordBot) 3.5+.
+
+```
+[p]repo add AriaCogs https://github.com/<owner>/AriaCogs
+[p]cog install AriaCogs <cog>
+[p]load <cog>
+```
+
+| Cog | What it does |
+| --- | --- |
+| **reminders** | `[p]remind tomorrow 9am Call the dentist`. Natural time parsing, per-user timezones (`[p]remindtz`), recurring reminders (`daily`/`weekdays`/`weekly`/`monthly`), snooze buttons, `--dm`. Prefix + slash. |
+| **scheduledmsg** | `[p]sm #general weekdays 09:30 Stand-up!`. One-off or recurring channel messages with a per-server timezone, embeds (`--title`, `--color`), `--silent`, pause/resume and preview. |
+| **tags** | `[p]tag add rules Read #rules, {user}!`. Server tags with aliases, search, rename, slash autocomplete and variables. Tags can only ping the person who ran them. |
+| **nicktracker** | `[p]nicktrack @user`. Nickname history including joins/leaves; `[p]nicktrack search <name>` to find who used a nickname. |
+| **quotes** | Right-click a message → Apps → Quote (or reply with `[p]quote`) to get a quote-card image. Includes the message's image if it has one. |
+| **archivebox** | `[p]archive <url>` / `/archive` / Apps → Archive link. Sends pages to a self-hosted ArchiveBox instance. |
+
+## Time formats (reminders & scheduledmsg)
+
+- Relative: `30m`, `2h`, `1d2h`, `2 hours 30 minutes`, `in 3 days`
+- Time of day: `14:00`, `2pm`, `9:30am` (scheduledmsg also accepts `0200`)
+- Day + time: `tomorrow 9am`, `friday 17:00`, `2026-12-25 09:00`, `12/25 14:00` (MM/DD)
+- Day only: `tomorrow`, `monday` (09:00)
+
+Times of day use the user's (reminders) or server's (scheduledmsg) timezone. The default is UTC.

@@ -1,555 +1,480 @@
-import asyncio
-import calendar
-import discord
-import re
-from datetime import datetime, timedelta
-from typing import Optional
+from __future__ import annotations
 
-from redbot.core import commands, Config
+import asyncio
+import logging
+import re
+from typing import Optional, Tuple, Union
+
+import discord
+from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.utils.chat_formatting import pagify
+from redbot.core.utils.menus import menu
+
+from .timeutils import (
+    RECURRENCES,
+    advance_past,
+    drop_tokens,
+    get_tz,
+    parse_iso,
+    parse_when,
+    tz_name,
+    utcnow,
+)
+
+log = logging.getLogger("red.ariacogs.scheduledmsg")
+
+CHECK_INTERVAL = 20
+MAX_PER_GUILD = 100
+
+NAMED_COLORS = {
+    "red": 0xED4245, "green": 0x57F287, "blue": 0x3498DB, "yellow": 0xFEE75C,
+    "orange": 0xE67E22, "purple": 0x9B59B6, "pink": 0xEB459E, "cyan": 0x1ABC9C,
+    "teal": 0x1ABC9C, "white": 0xFFFFFF, "black": 0x000000, "blurple": 0x5865F2,
+    "grey": 0x95A5A6, "gray": 0x95A5A6, "gold": 0xF1C40F, "magenta": 0xFF00FF,
+    "navy": 0x000080,
+}
+BOOL_FLAGS = set(RECURRENCES) | {"once", "silent", "loud"}
+VALUE_FLAGS = {"title", "color", "colour"}
+
+Destination = Union[discord.TextChannel, discord.Thread, discord.VoiceChannel]
+
+
+def parse_color(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    value = value.lower().strip()
+    if value in NAMED_COLORS:
+        return NAMED_COLORS[value]
+    value = value.removeprefix("#").removeprefix("0x")
+    if re.fullmatch(r"[0-9a-f]{6}", value):
+        return int(value, 16)
+    return None
+
+
+def parse_flags(text: str) -> Tuple[dict, str]:
+    """Consume leading ``--flag`` / ``--flag value`` tokens. Preserves the rest verbatim."""
+    flags: dict = {}
+    text = text.strip()
+    while True:
+        m = re.match(r"^--(\w+)(?=\s|$)", text)
+        if not m or m.group(1).lower() not in BOOL_FLAGS | VALUE_FLAGS:
+            break
+        name = m.group(1).lower()
+        text = text[m.end():].lstrip()
+        if name in BOOL_FLAGS:
+            flags[name] = True
+            continue
+        vm = re.match(r'"([^"]*)"|\'([^\']*)\'|(\S+)', text)
+        if not vm:
+            break
+        flags["color" if name == "colour" else name] = next(g for g in vm.groups() if g is not None)
+        text = text[vm.end():].lstrip()
+    return flags, text
+
+
+def apply_flags(msg: dict, flags: dict) -> Optional[str]:
+    """Apply parsed flags to a stored message dict. Returns an error string or None."""
+    for r in RECURRENCES:
+        if flags.get(r):
+            msg["recurring"] = r
+    if flags.get("once"):
+        msg["recurring"] = None
+    if flags.get("silent"):
+        msg["silent"] = True
+    if flags.get("loud"):
+        msg["silent"] = False
+    if "title" in flags:
+        msg["embed_title"] = None if flags["title"].lower() == "none" else flags["title"][:256]
+    if "color" in flags:
+        color = parse_color(flags["color"])
+        if color is None:
+            return f"Unknown colour `{flags['color']}`. Use a hex code like `#5865F2` or a name like `blue`."
+        msg["embed_color"] = color
+    return None
 
 
 class ScheduledMessage(commands.Cog):
-    """Schedule messages to be sent at a later time."""
+    """Schedule one-off or recurring messages in your server's channels."""
 
     def __init__(self, bot: Red):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=1234567890, force_registration=True)
+        self.config.register_guild(scheduled_messages=[], timezone="UTC")
+        self._task: Optional[asyncio.Task] = None
 
-        default_guild = {
-            "scheduled_messages": [],
-            "timezone": "UTC"
-        }
+    async def cog_load(self):
+        self._task = asyncio.create_task(self._scheduler_loop())
 
-        self.config.register_guild(**default_guild)
-        self.scheduler_task = asyncio.create_task(self.scheduler_loop())
+    async def cog_unload(self):
+        if self._task:
+            self._task.cancel()
 
-    def cog_unload(self):
-        self.scheduler_task.cancel()
+    async def red_delete_data_for_user(self, *, requester, user_id: int):
+        # Scheduled messages belong to the server; we only anonymise the author.
+        for guild_id, data in (await self.config.all_guilds()).items():
+            if any(m.get("author_id") == user_id for m in data.get("scheduled_messages", [])):
+                async with self.config.guild_from_id(guild_id).scheduled_messages() as msgs:
+                    for m in msgs:
+                        if m.get("author_id") == user_id:
+                            m["author_id"] = 0
 
-    async def scheduler_loop(self):
-        """Background loop that checks for due messages every 30 seconds."""
-        await self.bot.wait_until_ready()
+    # ── Scheduler ────────────────────────────────────────────────────────────
+
+    async def _scheduler_loop(self):
+        await self.bot.wait_until_red_ready()
         while True:
             try:
-                await self.check_scheduled_messages()
-            except Exception as e:
-                print(f"[ScheduledMessage] Error in scheduler loop: {e}")
-            await asyncio.sleep(30)
+                await self._check_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Error while checking scheduled messages")
+            await asyncio.sleep(CHECK_INTERVAL)
 
-    def get_next_occurrence(self, dt: datetime, recurring: str) -> datetime:
-        """Calculate the next occurrence of a recurring message."""
-        if recurring == "daily":
-            return dt + timedelta(days=1)
-        elif recurring == "weekly":
-            return dt + timedelta(weeks=1)
-        elif recurring == "monthly":
-            month = dt.month
-            year = dt.year
-            if month == 12:
-                month = 1
-                year += 1
-            else:
-                month += 1
-            max_day = calendar.monthrange(year, month)[1]
-            day = min(dt.day, max_day)
-            return dt.replace(year=year, month=month, day=day)
-        return dt
-
-    async def check_scheduled_messages(self):
-        """Check all guilds for messages that are due to be sent."""
-        now = datetime.utcnow()
-        all_guilds = await self.config.all_guilds()
-
-        for guild_id, data in all_guilds.items():
+    async def _check_due(self):
+        now = utcnow()
+        for guild_id, data in (await self.config.all_guilds()).items():
             guild = self.bot.get_guild(guild_id)
-            if not guild:
+            if guild is None or guild.unavailable:
                 continue
-
-            messages = data.get("scheduled_messages", [])
-            if not messages:
+            due = [
+                m for m in data.get("scheduled_messages", [])
+                if not m.get("paused") and parse_iso(m["time"]) <= now
+            ]
+            if not due:
                 continue
+            tz = get_tz(data.get("timezone")) or get_tz("UTC")
+            dropped = set()
+            for msg in due:
+                channel = guild.get_channel_or_thread(msg["channel_id"])
+                if channel is None:
+                    log.info("Dropping scheduled message %s in %s: channel deleted", msg["id"], guild_id)
+                    dropped.add(msg["id"])
+                    continue
+                try:
+                    await self._send(channel, msg)
+                except discord.HTTPException:
+                    log.warning("Failed to send scheduled message %s in %s", msg["id"], guild_id, exc_info=True)
 
-            updated = False
+            due_ids = {m["id"] for m in due}
+            async with self.config.guild(guild).scheduled_messages() as messages:
+                keep = []
+                for m in messages:
+                    if m["id"] not in due_ids:
+                        keep.append(m)
+                    elif m["id"] not in dropped and m.get("recurring"):
+                        m["time"] = advance_past(parse_iso(m["time"]), m["recurring"], tz, now).isoformat()
+                        keep.append(m)
+                messages[:] = keep
 
-            for msg in messages:
-                scheduled_time = datetime.fromisoformat(msg["time"])
+    async def _send(self, channel: Destination, msg: dict, *, preview: bool = False):
+        perms = channel.permissions_for(channel.guild.me)
+        if not perms.send_messages:
+            log.info("Missing Send Messages in %s; skipping scheduled message %s", channel.id, msg.get("id"))
+            return
+        content = msg["content"]
+        if preview:
+            mentions = discord.AllowedMentions.none()
+        else:
+            mentions = discord.AllowedMentions(
+                everyone=("@everyone" in content or "@here" in content) and perms.mention_everyone,
+                roles=[discord.Object(int(r)) for r in re.findall(r"<@&(\d+)>", content)] or False,
+                users=[discord.Object(int(u)) for u in re.findall(r"<@!?(\d+)>", content)] or False,
+            )
+        kwargs = {"allowed_mentions": mentions, "silent": bool(msg.get("silent"))}
+        if msg.get("embed_title"):
+            color = msg.get("embed_color")
+            if color is None:
+                color = await self.bot.get_embed_color(channel)
+            embed = discord.Embed(title=msg["embed_title"], description=content, color=color)
+            # Embeds can't ping, so put any mentions in the message content too.
+            pings = " ".join(re.findall(r"<@[!&]?\d+>|@everyone|@here", content))
+            await channel.send(pings or None, embed=embed, **kwargs)
+        else:
+            await channel.send(content, **kwargs)
 
-                if scheduled_time <= now:
-                    channel = guild.get_channel(msg["channel_id"])
-                    if channel and isinstance(channel, discord.TextChannel):
-                        perms = channel.permissions_for(guild.me)
-                        if perms.send_messages:
-                            content = msg["content"]
+    # ── Helpers ──────────────────────────────────────────────────────────────
 
-                            # Extract specific mention IDs from the stored content so Discord
-                            # definitely parses them instead of silently stripping them.
-                            role_ids = [int(r) for r in re.findall(r"<@&(\d+)>", content)]
-                            user_ids = [int(u) for u in re.findall(r"<@!?(\d+)>", content)]
-                            everyone = "@everyone" in content or "@here" in content
+    async def _guild_tz(self, guild: discord.Guild):
+        return get_tz(await self.config.guild(guild).timezone()) or get_tz("UTC")
 
-                            allowed_mentions = discord.AllowedMentions(
-                                everyone=everyone and perms.mention_everyone,
-                                roles=role_ids or False,
-                                users=user_ids or False,
-                                replied_user=False,
-                            )
-
-                            if msg.get("embed_title"):
-                                color = msg.get("embed_color")
-                                if color is None:
-                                    color = await self.bot.get_embed_color(channel)
-                                embed = discord.Embed(
-                                    title=msg["embed_title"],
-                                    description=content,
-                                    color=color
-                                )
-                                try:
-                                    await channel.send(embed=embed, allowed_mentions=allowed_mentions)
-                                except discord.HTTPException:
-                                    pass
-                            else:
-                                try:
-                                    await channel.send(content, allowed_mentions=allowed_mentions)
-                                except discord.HTTPException:
-                                    pass
-
-                    if msg.get("recurring"):
-                        next_time = self.get_next_occurrence(scheduled_time, msg["recurring"])
-                        msg["time"] = next_time.isoformat()
-                        updated = True
-                    else:
-                        msg["_remove"] = True
-                        updated = True
-
-            if updated:
-                new_messages = [m for m in messages if not m.get("_remove")]
-                await self.config.guild(guild).scheduled_messages.set(new_messages)
-
-    def parse_time(self, time_str: str) -> Optional[datetime]:
-        """Parse various time formats into a UTC datetime."""
-        now = datetime.utcnow()
-
-        # HHMM format (0200)
-        if re.match(r"^\d{4}$", time_str):
-            hour = int(time_str[:2])
-            minute = int(time_str[2:])
-            if not (0 <= hour < 24 and 0 <= minute < 60):
-                return None
-            scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if scheduled <= now:
-                scheduled += timedelta(days=1)
-            return scheduled
-
-        # HH:MM format (02:00 or 2:00)
-        if re.match(r"^\d{1,2}:\d{2}$", time_str):
-            hour, minute = map(int, time_str.split(":"))
-            if not (0 <= hour < 24 and 0 <= minute < 60):
-                return None
-            scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if scheduled <= now:
-                scheduled += timedelta(days=1)
-            return scheduled
-
-        # YYYY-MM-DD HH:MM
-        if re.match(r"^\d{4}-\d{2}-\d{2} \d{1,2}:\d{2}$", time_str):
-            try:
-                return datetime.strptime(time_str, "%Y-%m-%d %H:%M")
-            except ValueError:
-                return None
-
-        # MM/DD HH:MM
-        if re.match(r"^\d{1,2}/\d{1,2} \d{1,2}:\d{2}$", time_str):
-            try:
-                dt = datetime.strptime(time_str, "%m/%d %H:%M")
-                scheduled = dt.replace(year=now.year)
-                if scheduled <= now:
-                    scheduled = scheduled.replace(year=now.year + 1)
-                return scheduled
-            except ValueError:
-                return None
-
-        return None
-
-    def parse_flags(self, content: str):
-        """Parse flags like --daily, --weekly, --monthly, --title, --color from content."""
-        flags = {
-            'daily': False,
-            'weekly': False,
-            'monthly': False,
-            'title': None,
-            'color': None,
-        }
-        text = content.strip()
-
-        while True:
-            # Match a flag name at the start of the text
-            m = re.match(r'^--(\w+)(?:\s+|\b)', text)
-            if not m:
-                break
-
-            name = m.group(1).lower()
-            if name not in flags:
-                break
-
-            # Consume the flag name (and trailing whitespace)
-            text = text[m.end():].lstrip()
-
-            if name in ('daily', 'weekly', 'monthly'):
-                # Boolean flag — no value to consume
-                flags[name] = True
-            else:
-                # Value flag — capture the next token (quoted or unquoted)
-                vm = re.match(r'(?:"([^"]*)"|\'([^\']*)\'|([^\s]+))', text)
-                if not vm:
-                    break
-                val = vm.group(1) or vm.group(2) or vm.group(3)
-                flags[name] = val
-                text = text[vm.end():].lstrip()
-
-        return flags, text.strip()
-
-    def parse_color(self, color_str: Optional[str]) -> Optional[int]:
-        """Parse a color string into an integer color value."""
-        if not color_str:
+    @staticmethod
+    def _mention_problem(author: discord.Member, channel: Destination, content: str) -> Optional[str]:
+        """Stop people scheduling pings they couldn't send themselves."""
+        perms = channel.permissions_for(author)
+        if perms.mention_everyone:
             return None
-
-        color_str = color_str.lower().strip()
-
-        named_colors = {
-            'red': 0xFF0000,
-            'green': 0x00FF00,
-            'blue': 0x0000FF,
-            'yellow': 0xFFFF00,
-            'orange': 0xFFA500,
-            'purple': 0x800080,
-            'pink': 0xFFC0CB,
-            'cyan': 0x00FFFF,
-            'white': 0xFFFFFF,
-            'black': 0x000000,
-            'blurple': 0x5865F2,
-            'grey': 0x808080,
-            'gray': 0x808080,
-            'gold': 0xFFD700,
-            'magenta': 0xFF00FF,
-            'teal': 0x008080,
-            'navy': 0x000080,
-        }
-
-        if color_str in named_colors:
-            return named_colors[color_str]
-
-        color_str = color_str.lstrip('#')
-        if re.match(r'^[0-9a-f]{6}$', color_str):
-            return int(color_str, 16)
-
-        if re.match(r'^0x[0-9a-f]{6}$', color_str):
-            return int(color_str, 16)
-
+        if "@everyone" in content or "@here" in content:
+            return "You don't have permission to mention @everyone/@here in that channel."
+        for rid in re.findall(r"<@&(\d+)>", content):
+            role = channel.guild.get_role(int(rid))
+            if role and not role.mentionable:
+                return f"You don't have permission to ping {role.name}."
         return None
 
-    def generate_id(self, messages: list) -> int:
-        """Generate a unique ID for a new scheduled message."""
-        if not messages:
-            return 1
-        return max(m.get("id", 0) for m in messages) + 1
+    async def _can_manage(self, ctx: commands.Context, msg: dict) -> bool:
+        return msg.get("author_id") == ctx.author.id or await self.bot.is_mod(ctx.author)
+
+    def _describe_when(self, msg: dict) -> str:
+        t = parse_iso(msg["time"])
+        return f"{discord.utils.format_dt(t, 'F')} ({discord.utils.format_dt(t, 'R')})"
+
+    # ── Commands ─────────────────────────────────────────────────────────────
 
     @commands.guild_only()
     @commands.mod_or_permissions(manage_messages=True)
     @commands.group(name="schedule", aliases=["sm", "schedmsg"], invoke_without_command=True)
-    async def schedule(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None,
-                       time: Optional[str] = None, *, content: Optional[str] = None):
+    async def schedule(self, ctx: commands.Context, channel: Optional[Destination] = None, *, rest: Optional[str] = None):
         """Schedule a message to be sent later.
 
-        **Usage:**
-        `[p]schedule #channel 0200 Your message here`
-        `[p]sm #general 02:00 Hey Early Birds!`
-        `[p]schedule #announcements 2024-12-25 14:00 Merry Christmas!`
+        **Usage:** `[p]schedule #channel <when> [flags] <message>`
 
-        **Flags (must come before message content):**
-        `--daily` — Repeat every day
-        `--weekly` — Repeat every week
-        `--monthly` — Repeat every month
-        `--title "Title"` — Send as an embed with a title
-        `--color blue` — Set embed color (hex or name)
+        **Examples:**
+        `[p]sm #general 0200 Hey early birds!`
+        `[p]sm #general tomorrow 9am Good morning!`
+        `[p]sm #announcements 2026-12-25 09:00 --title "Merry Christmas" 🎄`
+        `[p]sm #standup weekdays 09:30 --silent Stand-up in 5`
 
-        **Time formats:**
-        - `HHMM` (0200 for 2:00 AM)
-        - `HH:MM` (02:00 or 2:00)
-        - `YYYY-MM-DD HH:MM` (2024-12-25 14:00)
-        - `MM/DD HH:MM` (12/25 14:00)
+        **Repeat:** start the time with `daily`, `weekdays`, `weekly`, `monthly` (or use `--daily` etc.)
+        **Flags:** `--title "Title"` (send as embed), `--color blue`, `--silent` (no push notification)
 
-        Times are in **UTC** by default.
+        Times use this server's timezone — see `[p]schedule timezone`.
         """
-        if channel is None or time is None or content is None:
-            await ctx.send_help()
-            return
-
-        await ctx.invoke(self.schedule_message, channel=channel, time=time, content=content)
+        if channel is None or not rest:
+            return await ctx.send_help()
+        await self._create(ctx, channel, rest)
 
     @schedule.command(name="message", aliases=["add", "create"])
-    async def schedule_message(self, ctx: commands.Context, channel: discord.TextChannel,
-                               time: str, *, content: str):
-        """Schedule a message to be sent at a specific time."""
-        flags, actual_content = self.parse_flags(content)
+    async def schedule_message(self, ctx: commands.Context, channel: Destination, *, rest: str):
+        """Schedule a message. Same syntax as `[p]schedule`."""
+        await self._create(ctx, channel, rest)
 
-        recurring = None
-        if flags['daily']:
-            recurring = "daily"
-        elif flags['weekly']:
-            recurring = "weekly"
-        elif flags['monthly']:
-            recurring = "monthly"
+    async def _create(self, ctx: commands.Context, channel: Destination, rest: str):
+        msg: dict = {"recurring": None, "embed_title": None, "embed_color": None, "silent": False}
 
-        embed_title = flags['title']
-        embed_color = self.parse_color(flags['color'])
+        flags, text = parse_flags(rest)
+        tokens = text.split()
+        if tokens and tokens[0].lower() in RECURRENCES:
+            flags[tokens[0].lower()] = True
+            text = drop_tokens(text, 1)
+            tokens = tokens[1:]
 
-        if not actual_content:
-            return await ctx.send("You must provide some message content.")
-
-        if len(actual_content) > 2000 and not embed_title:
-            return await ctx.send("Message content is too long! Discord has a 2000 character limit.")
-        if len(actual_content) > 4096 and embed_title:
-            return await ctx.send("Embed description is too long! Maximum is 4096 characters.")
-
-        scheduled_time = self.parse_time(time)
-        if not scheduled_time:
+        tz = await self._guild_tz(ctx.guild)
+        when, used = parse_when(tokens, tz, allow_hhmm=True)
+        if when is None:
             return await ctx.send(
-                "Invalid time format. Use `HHMM`, `HH:MM`, `YYYY-MM-DD HH:MM`, or `MM/DD HH:MM`."
+                "❌ I couldn't understand that time. Try `0200`, `14:30`, `2pm`, `tomorrow 9am`, "
+                "`friday 17:00`, `2026-12-25 09:00` or `2h`."
             )
+        more_flags, content = parse_flags(drop_tokens(text, used))
+        flags.update(more_flags)
+        if err := apply_flags(msg, flags):
+            return await ctx.send(f"❌ {err}")
 
-        if scheduled_time < datetime.utcnow():
-            return await ctx.send("That time is in the past!")
-
-        if not channel.permissions_for(ctx.guild.me).send_messages:
-            return await ctx.send(f"I don't have permission to send messages in {channel.mention}.")
+        if not content:
+            return await ctx.send("❌ You need to provide some message content.")
+        limit = 4096 if msg["embed_title"] else 2000
+        if len(content) > limit:
+            return await ctx.send(f"❌ That's too long — the limit is {limit} characters.")
+        perms = channel.permissions_for(ctx.guild.me)
+        if not perms.send_messages or (msg["embed_title"] and not perms.embed_links):
+            return await ctx.send(f"❌ I can't send {'embeds' if msg['embed_title'] else 'messages'} in {channel.mention}.")
+        if problem := self._mention_problem(ctx.author, channel, content):
+            return await ctx.send(f"❌ {problem}")
 
         async with self.config.guild(ctx.guild).scheduled_messages() as messages:
-            msg_id = self.generate_id(messages)
-            messages.append({
-                "id": msg_id,
-                "channel_id": channel.id,
-                "author_id": ctx.author.id,
-                "time": scheduled_time.isoformat(),
-                "content": actual_content,
-                "recurring": recurring,
-                "embed_title": embed_title,
-                "embed_color": embed_color,
-                "created_at": datetime.utcnow().isoformat()
-            })
+            if len(messages) >= MAX_PER_GUILD:
+                return await ctx.send(f"❌ This server already has {MAX_PER_GUILD} scheduled messages.")
+            msg_id = max((m.get("id", 0) for m in messages), default=0) + 1
+            msg.update(
+                id=msg_id,
+                channel_id=channel.id,
+                author_id=ctx.author.id,
+                time=when.isoformat(),
+                content=content,
+                paused=False,
+                created_at=utcnow().isoformat(),
+            )
+            messages.append(msg)
 
-        embed = discord.Embed(
-            title="✅ Message Scheduled",
-            color=await ctx.embed_color(),
-            timestamp=scheduled_time
-        )
-        embed.add_field(name="ID", value=msg_id, inline=True)
-        embed.add_field(name="Channel", value=channel.mention, inline=True)
-        if recurring:
-            embed.add_field(name="Recurring", value=recurring.capitalize(), inline=True)
-        if embed_title:
-            embed.add_field(name="Embed Title", value=embed_title, inline=True)
-            if embed_color is not None:
-                embed.add_field(name="Embed Color", value=f"#{embed_color:06x}", inline=True)
-        embed.add_field(name="Content", value=actual_content[:1024], inline=False)
-        embed.set_footer(text="Scheduled for")
+        await ctx.send(embed=await self._info_embed(ctx, msg, title="✅ Message scheduled"))
 
-        await ctx.send(embed=embed)
+    async def _info_embed(self, ctx: commands.Context, msg: dict, *, title: str) -> discord.Embed:
+        channel = ctx.guild.get_channel_or_thread(msg["channel_id"])
+        embed = discord.Embed(title=title, description=msg["content"][:4000], color=await ctx.embed_color())
+        embed.add_field(name="ID", value=str(msg["id"]))
+        embed.add_field(name="Channel", value=channel.mention if channel else "*deleted*")
+        author = ctx.guild.get_member(msg.get("author_id", 0))
+        embed.add_field(name="By", value=author.mention if author else "Unknown")
+        embed.add_field(name="Next send" if msg.get("recurring") else "Sends", value=self._describe_when(msg), inline=False)
+        extras = []
+        if msg.get("recurring"):
+            extras.append(f"🔁 {msg['recurring']}")
+        if msg.get("embed_title"):
+            c = msg.get("embed_color")
+            extras.append(f"📎 embed “{msg['embed_title']}”" + (f" #{c:06x}" if c is not None else ""))
+        if msg.get("silent"):
+            extras.append("🔕 silent")
+        if msg.get("paused"):
+            extras.append("⏸️ paused")
+        if extras:
+            embed.add_field(name="Options", value=" · ".join(extras), inline=False)
+        return embed
 
     @schedule.command(name="list", aliases=["ls"])
-    async def schedule_list(self, ctx: commands.Context):
-        """List all scheduled messages for this server."""
+    async def schedule_list(self, ctx: commands.Context, channel: Optional[Destination] = None):
+        """List scheduled messages (optionally only for one channel)."""
         messages = await self.config.guild(ctx.guild).scheduled_messages()
-
+        if channel:
+            messages = [m for m in messages if m["channel_id"] == channel.id]
         if not messages:
-            return await ctx.send("There are no scheduled messages.")
+            return await ctx.send("📭 There are no scheduled messages.")
 
-        msg_lines = []
-        for msg in messages:
-            channel = ctx.guild.get_channel(msg["channel_id"])
-            ch_name = channel.mention if channel else f"Deleted Channel (`{msg['channel_id']}`)"
-            author = ctx.guild.get_member(msg["author_id"])
-            author_name = author.mention if author else f"Unknown (`{msg['author_id']}`)"
-            time = datetime.fromisoformat(msg["time"])
+        lines = []
+        for m in sorted(messages, key=lambda m: parse_iso(m["time"])):
+            ch = ctx.guild.get_channel_or_thread(m["channel_id"])
+            tags = [ch.mention if ch else "*deleted channel*"]
+            if m.get("recurring"):
+                tags.append(f"🔁 {m['recurring']}")
+            if m.get("embed_title"):
+                tags.append("📎")
+            if m.get("paused"):
+                tags.append("⏸️ paused")
+            preview = m["content"].replace("\n", " ")
+            preview = preview if len(preview) <= 80 else preview[:77] + "…"
+            t = parse_iso(m["time"])
+            lines.append(f"`{m['id']}` · {discord.utils.format_dt(t, 'f')} · {' · '.join(tags)}\n{preview}")
 
-            extra = []
-            if msg.get("recurring"):
-                extra.append(f"🔁 {msg['recurring'].capitalize()}")
-            if msg.get("embed_title"):
-                extra.append("📎 Embed")
-
-            msg_lines.append(
-                f"**ID:** `{msg['id']}` | **Channel:** {ch_name} | **By:** {author_name}\n"
-                f"**Time:** {discord.utils.format_dt(time, 'F')} ({discord.utils.format_dt(time, 'R')})"
-                f"{(' | ' + ' | '.join(extra)) if extra else ''}\n"
-                f"**Content:** {msg['content'][:100]}{'...' if len(msg['content']) > 100 else ''}"
+        color = await ctx.embed_color()
+        pages = list(pagify("\n\n".join(lines), delims=["\n\n"], page_length=1800))
+        embeds = [
+            discord.Embed(title="📋 Scheduled messages", description=p, color=color).set_footer(
+                text=f"Page {i}/{len(pages)} · {len(messages)} total"
             )
-
-        output = "\n\n".join(msg_lines)
-
-        for page in pagify(output, delims=["\n\n"], page_length=1900):
-            embed = discord.Embed(
-                title="📋 Scheduled Messages",
-                description=page,
-                color=await ctx.embed_color()
-            )
-            await ctx.send(embed=embed)
-
-    @schedule.command(name="cancel", aliases=["remove", "delete", "rm"])
-    async def schedule_cancel(self, ctx: commands.Context, message_id: int):
-        """Cancel a scheduled message by its ID."""
-        async with self.config.guild(ctx.guild).scheduled_messages() as messages:
-            msg = next((m for m in messages if m["id"] == message_id), None)
-
-            if not msg:
-                return await ctx.send(f"No scheduled message found with ID `{message_id}`.")
-
-            if msg["author_id"] != ctx.author.id:
-                is_admin = await self.bot.is_admin(ctx.author)
-                if not is_admin:
-                    return await ctx.send("You can only cancel your own scheduled messages.")
-
-            messages.remove(msg)
-
-        await ctx.send(f"✅ Scheduled message `{message_id}` has been cancelled.")
-
-    @schedule.command(name="edit")
-    async def schedule_edit(self, ctx: commands.Context, message_id: int,
-                            time: Optional[str] = None, *, content: Optional[str] = None):
-        """Edit a scheduled message. Provide a new time and/or content.
-
-        **Usage:**
-        `[p]schedule edit 5 15:00 New message content`
-        `[p]schedule edit 5 New message content` (only edit content)
-        `[p]schedule edit 5 15:00` (only edit time)
-
-        You can also use flags in the content:
-        `[p]schedule edit 5 --daily --title "New Title" Updated message`
-        """
-        if not time and not content:
-            return await ctx.send("You must provide a new time or content to edit.")
-
-        async with self.config.guild(ctx.guild).scheduled_messages() as messages:
-            msg = next((m for m in messages if m["id"] == message_id), None)
-
-            if not msg:
-                return await ctx.send(f"No scheduled message found with ID `{message_id}`.")
-
-            if msg["author_id"] != ctx.author.id:
-                is_admin = await self.bot.is_admin(ctx.author)
-                if not is_admin:
-                    return await ctx.send("You can only edit your own scheduled messages.")
-
-            scheduled_time = self.parse_time(time) if time else None
-
-            if scheduled_time and not content:
-                if scheduled_time < datetime.utcnow():
-                    return await ctx.send("That time is in the past!")
-                msg["time"] = scheduled_time.isoformat()
-
-            elif scheduled_time and content:
-                if scheduled_time < datetime.utcnow():
-                    return await ctx.send("That time is in the past!")
-                msg["time"] = scheduled_time.isoformat()
-
-                flags, actual_content = self.parse_flags(content)
-                if flags['daily']:
-                    msg["recurring"] = "daily"
-                elif flags['weekly']:
-                    msg["recurring"] = "weekly"
-                elif flags['monthly']:
-                    msg["recurring"] = "monthly"
-
-                if flags['title'] is not None:
-                    msg["embed_title"] = flags['title']
-                if flags['color'] is not None:
-                    parsed_color = self.parse_color(flags['color'])
-                    if parsed_color is not None:
-                        msg["embed_color"] = parsed_color
-
-                if actual_content:
-                    max_len = 4096 if msg.get("embed_title") else 2000
-                    if len(actual_content) > max_len:
-                        return await ctx.send(f"Content is too long! Maximum is {max_len} characters.")
-                    msg["content"] = actual_content
-
-            else:
-                full_content = f"{time} {content}" if time and content else (time or content)
-                flags, actual_content = self.parse_flags(full_content)
-
-                if flags['daily']:
-                    msg["recurring"] = "daily"
-                elif flags['weekly']:
-                    msg["recurring"] = "weekly"
-                elif flags['monthly']:
-                    msg["recurring"] = "monthly"
-
-                if flags['title'] is not None:
-                    msg["embed_title"] = flags['title']
-                if flags['color'] is not None:
-                    parsed_color = self.parse_color(flags['color'])
-                    if parsed_color is not None:
-                        msg["embed_color"] = parsed_color
-
-                if actual_content:
-                    max_len = 4096 if msg.get("embed_title") else 2000
-                    if len(actual_content) > max_len:
-                        return await ctx.send(f"Content is too long! Maximum is {max_len} characters.")
-                    msg["content"] = actual_content
-
-        await ctx.send(f"✅ Scheduled message `{message_id}` has been updated.")
+            for i, p in enumerate(pages, 1)
+        ]
+        if len(embeds) == 1:
+            await ctx.send(embed=embeds[0])
+        else:
+            await menu(ctx, embeds)
 
     @schedule.command(name="info", aliases=["details", "show"])
     async def schedule_info(self, ctx: commands.Context, message_id: int):
-        """Show details of a specific scheduled message."""
-        messages = await self.config.guild(ctx.guild).scheduled_messages()
-        msg = next((m for m in messages if m["id"] == message_id), None)
-
+        """Show details of a scheduled message."""
+        msg = next((m for m in await self.config.guild(ctx.guild).scheduled_messages() if m["id"] == message_id), None)
         if not msg:
-            return await ctx.send(f"No scheduled message found with ID `{message_id}`.")
+            return await ctx.send(f"❌ No scheduled message with ID `{message_id}`.")
+        await ctx.send(embed=await self._info_embed(ctx, msg, title=f"📨 Scheduled message #{message_id}"))
 
-        channel = ctx.guild.get_channel(msg["channel_id"])
-        author = ctx.guild.get_member(msg["author_id"])
-        time = datetime.fromisoformat(msg["time"])
-        created = datetime.fromisoformat(msg["created_at"])
+    @schedule.command(name="preview", aliases=["test"])
+    async def schedule_preview(self, ctx: commands.Context, message_id: int):
+        """Send a copy of a scheduled message here, without pinging anyone."""
+        msg = next((m for m in await self.config.guild(ctx.guild).scheduled_messages() if m["id"] == message_id), None)
+        if not msg:
+            return await ctx.send(f"❌ No scheduled message with ID `{message_id}`.")
+        await self._send(ctx.channel, msg, preview=True)
 
-        embed = discord.Embed(
-            title=f"📨 Scheduled Message #{message_id}",
-            color=await ctx.embed_color()
-        )
-        embed.add_field(name="Channel", value=channel.mention if channel else "Deleted", inline=True)
-        embed.add_field(name="Author", value=author.mention if author else "Unknown", inline=True)
-        if msg.get("recurring"):
-            embed.add_field(name="Recurring", value=msg["recurring"].capitalize(), inline=True)
-        if msg.get("embed_title"):
-            color_val = msg.get("embed_color")
-            embed.add_field(name="Embed Title", value=msg["embed_title"], inline=True)
-            embed.add_field(name="Embed Color", value=f"#{color_val:06x}" if color_val else "Default", inline=True)
-        embed.add_field(
-            name="Scheduled Time",
-            value=f"{discord.utils.format_dt(time, 'F')}\n{discord.utils.format_dt(time, 'R')}",
-            inline=False
-        )
-        embed.add_field(name="Content", value=msg["content"][:1024], inline=False)
-        embed.set_footer(text=f"Created on {discord.utils.format_dt(created, 'F')}")
+    @schedule.command(name="cancel", aliases=["remove", "delete", "rm"])
+    async def schedule_cancel(self, ctx: commands.Context, message_id: int):
+        """Cancel a scheduled message."""
+        async with self.config.guild(ctx.guild).scheduled_messages() as messages:
+            msg = next((m for m in messages if m["id"] == message_id), None)
+            if not msg:
+                return await ctx.send(f"❌ No scheduled message with ID `{message_id}`.")
+            if not await self._can_manage(ctx, msg):
+                return await ctx.send("❌ You can only cancel your own scheduled messages.")
+            messages.remove(msg)
+        await ctx.send(f"✅ Cancelled scheduled message `{message_id}`.")
 
-        await ctx.send(embed=embed)
+    async def _set_paused(self, ctx: commands.Context, message_id: int, paused: bool):
+        tz = await self._guild_tz(ctx.guild)
+        async with self.config.guild(ctx.guild).scheduled_messages() as messages:
+            msg = next((m for m in messages if m["id"] == message_id), None)
+            if not msg:
+                return await ctx.send(f"❌ No scheduled message with ID `{message_id}`.")
+            if not await self._can_manage(ctx, msg):
+                return await ctx.send("❌ You can only change your own scheduled messages.")
+            msg["paused"] = paused
+            if not paused and parse_iso(msg["time"]) <= utcnow():
+                if not msg.get("recurring"):
+                    msg["paused"] = True
+                    return await ctx.send("❌ That message's send time has passed. Edit its time first.")
+                msg["time"] = advance_past(parse_iso(msg["time"]), msg["recurring"], tz).isoformat()
+            when = self._describe_when(msg)
+        await ctx.send(f"{'⏸️ Paused' if paused else '▶️ Resumed'} `{message_id}`." + ("" if paused else f" Next send: {when}"))
 
-    @commands.guild_only()
+    @schedule.command(name="pause")
+    async def schedule_pause(self, ctx: commands.Context, message_id: int):
+        """Pause a scheduled message without deleting it."""
+        await self._set_paused(ctx, message_id, True)
+
+    @schedule.command(name="resume")
+    async def schedule_resume(self, ctx: commands.Context, message_id: int):
+        """Resume a paused scheduled message."""
+        await self._set_paused(ctx, message_id, False)
+
+    @schedule.command(name="edit")
+    async def schedule_edit(self, ctx: commands.Context, message_id: int, *, changes: str):
+        """Edit a scheduled message's time, options and/or content.
+
+        Everything is optional, in this order: `[flags] [new time] [flags] [new content]`
+
+        **Examples:**
+        `[p]sm edit 5 15:00` — just move it
+        `[p]sm edit 5 New text here` — just change the text
+        `[p]sm edit 5 --weekly --title "Weekly" friday 17:00 Updated text`
+        `[p]sm edit 5 --once` — stop repeating · `--title none` — send as plain text
+        """
+        tz = await self._guild_tz(ctx.guild)
+        flags, text = parse_flags(changes)
+        tokens = text.split()
+        when, used = parse_when(tokens, tz, allow_hhmm=True)
+        more_flags, content = parse_flags(drop_tokens(text, used))
+        flags.update(more_flags)
+
+        async with self.config.guild(ctx.guild).scheduled_messages() as messages:
+            msg = next((m for m in messages if m["id"] == message_id), None)
+            if not msg:
+                return await ctx.send(f"❌ No scheduled message with ID `{message_id}`.")
+            if not await self._can_manage(ctx, msg):
+                return await ctx.send("❌ You can only edit your own scheduled messages.")
+            updated = dict(msg)
+            if err := apply_flags(updated, flags):
+                return await ctx.send(f"❌ {err}")
+            if when:
+                updated["time"] = when.isoformat()
+            if content:
+                updated["content"] = content
+            limit = 4096 if updated.get("embed_title") else 2000
+            if len(updated["content"]) > limit:
+                return await ctx.send(f"❌ That's too long — the limit is {limit} characters.")
+            channel = ctx.guild.get_channel_or_thread(updated["channel_id"])
+            if channel and (problem := self._mention_problem(ctx.author, channel, updated["content"])):
+                return await ctx.send(f"❌ {problem}")
+            if updated == msg:
+                return await ctx.send("❌ Nothing to change. See `[p]help schedule edit`.")
+            msg.update(updated)
+        await ctx.send(embed=await self._info_embed(ctx, msg, title=f"✏️ Updated #{message_id}"))
+
     @commands.admin_or_permissions(manage_guild=True)
-    @schedule.group(name="timezone", aliases=["tz"])
-    async def schedule_timezone(self, ctx: commands.Context):
-        """Configure the timezone for scheduled messages. (Currently informational only — all times are UTC)"""
-        await ctx.send_help()
+    @schedule.command(name="timezone", aliases=["tz"])
+    async def schedule_timezone(self, ctx: commands.Context, timezone: Optional[str] = None):
+        """Show or set the timezone used for scheduled message times.
 
-    @schedule_timezone.command(name="set")
-    async def timezone_set(self, ctx: commands.Context, timezone: str):
-        """Set the server's timezone. (Not yet implemented — defaults to UTC)"""
-        await ctx.send("Timezone support is not yet implemented. All times are treated as UTC.")
+        Use an IANA name like `Europe/London` or `America/New_York`.
+        Already-scheduled messages keep their exact send time; repeating
+        messages will follow the new timezone's clock from the next send.
+        """
+        if timezone is None:
+            tz = await self._guild_tz(ctx.guild)
+            return await ctx.send(f"🕒 This server's timezone is **{tz_name(tz)}** (it's {utcnow().astimezone(tz):%H:%M} there).")
+        tz = get_tz(timezone)
+        if tz is None:
+            return await ctx.send(
+                "❌ Unknown timezone. Use a name like `Europe/London` — "
+                "<https://en.wikipedia.org/wiki/List_of_tz_database_time_zones>"
+            )
+        await self.config.guild(ctx.guild).timezone.set(tz_name(tz))
+        await ctx.send(f"✅ Timezone set to **{tz_name(tz)}** (it's {utcnow().astimezone(tz):%H:%M} there).")
 
-    @schedule_timezone.command(name="show")
-    async def timezone_show(self, ctx: commands.Context):
-        """Show the current timezone setting."""
-        tz = await self.config.guild(ctx.guild).timezone()
-        await ctx.send(f"Current timezone: **{tz}** (All scheduled times should be provided in this timezone.)")

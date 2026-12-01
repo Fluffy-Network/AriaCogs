@@ -1,0 +1,9 @@
+{
+    "author": [
+        "AriaCogs"
+    ],
+    "name": "AriaCogs",
+    "short": "Utility cogs for Red-DiscordBot",
+    "description": "Reminders, scheduled messages, tags, nickname tracking, quote images and ArchiveBox integration.",
+    "install_msg": "Thanks for adding AriaCogs! Install a cog with `[p]cog install AriaCogs <cog>`."
+}

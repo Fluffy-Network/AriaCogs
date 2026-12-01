@@ -1,15 +1,30 @@
 {
-    "author": ["Red Cogs"],
+    "author": [
+        "Red Cogs"
+    ],
     "install_msg": "Thanks for installing Quotes! Right-click/long-press any message → Apps → Quote to generate a quote image, or reply to a message and run `[p]quote`.",
     "name": "Quotes",
     "short": "Turn messages into shareable quote images",
-    "description": "Generate polished quote-card images from a Discord message, featuring the message content, the author's username, display name, and avatar. Available as a message context menu command (right-click → Apps → Quote) and a prefix command that works in DMs and servers.",
-    "tags": ["utility", "quotes", "images", "fun"],
-    "requirements": ["pillow"],
+    "description": "Turn any message into an image that looks just like the Discord message: avatar, role-coloured name, markdown, mentions, emoji (Twemoji + custom), code blocks and images. Use Apps → Quote, reply with `[p]quote`, or pass a message link. Set the timestamp timezone with `[p]quoteset timezone`.",
+    "tags": [
+        "utility",
+        "quotes",
+        "images",
+        "fun"
+    ],
+    "requirements": [
+        "pillow",
+        "emoji",
+        "tzdata"
+    ],
     "hidden": false,
     "disabled": false,
     "min_bot_version": "3.5.0",
     "max_bot_version": "0.0.0",
-    "min_python_version": [3, 9, 0],
-    "end_user_data_statement": "This cog does not store any user data. It temporarily fetches message content and the author's avatar to render a one-off image, which is sent to the channel."
+    "min_python_version": [
+        3,
+        9,
+        0
+    ],
+    "end_user_data_statement": "This cog does not store any user data. It reads a message, its author's avatar and any emoji images to render a one-off image."
 }

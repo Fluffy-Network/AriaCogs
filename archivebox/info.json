@@ -2,10 +2,10 @@
     "author": [
         "Red Cogs"
     ],
-    "install_msg": "Thanks for installing ArchiveBox! Set your API key with `[p]set api archivebox api_key,<key>`. Use `[p]slash enablecog archivebox` and `[p]slash sync` to enable slash commands.",
+    "install_msg": "Thanks for installing ArchiveBox! Set your API key with `[p]set api archivebox api_key,<key>` and your server with `[p]archiveset url <url>`. Use `[p]slash enablecog archivebox` and `[p]slash sync` for slash commands; the message context menu (Apps → Archive link) is enabled automatically.",
     "name": "ArchiveBox",
     "short": "Submit URLs to ArchiveBox for archiving",
-    "description": "Archive web pages using a self-hosted ArchiveBox instance. Supports prefix commands, slash commands, API key authentication, status checks, configurable server URLs, screenshot embeds, and link buttons.",
+    "description": "Archive web pages with a self-hosted ArchiveBox instance. Prefix, slash and message-context-menu commands, duplicate detection, live progress, screenshot embeds and link buttons.",
     "tags": [
         "utility",
         "archive",

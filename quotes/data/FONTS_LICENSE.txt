@@ -1,0 +1,9 @@
+Bundled fonts
+
+Inter (Inter-*.otf)
+  Copyright 2016 The Inter Project Authors — https://github.com/rsms/inter
+  SIL Open Font License 1.1 — https://openfontlicense.org
+
+DejaVu Sans Mono (DejaVuSansMono.ttf)
+  Bitstream Vera / DejaVu fonts licence (free to use and redistribute)
+  https://dejavu-fonts.github.io/License.html

@@ -1,319 +1,678 @@
+"""Quotes — render a Discord message as an image that looks like a Discord message."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
 import io
+import logging
 import os
 import re
-from datetime import datetime
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone as dt_timezone
+from typing import Dict, List, Optional, Tuple
 
 import aiohttp
 import discord
-from PIL import Image, ImageDraw, ImageFont
+import emoji as emoji_lib
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from redbot.core import commands
+from redbot.core import Config, commands
 from redbot.core.bot import Red
+from redbot.core.data_manager import bundled_data_path
+
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
+    ZoneInfoNotFoundError = Exception  # type: ignore
+
+log = logging.getLogger("red.ariacogs.quotes")
+
+# ── Theme (Discord dark mode) ────────────────────────────────────────────────
+BG = (49, 51, 56)
+TEXT = (219, 222, 225)
+NAME = (242, 243, 245)
+MUTED = (148, 155, 164)
+LINK = (0, 168, 252)
+BLURPLE = (88, 101, 242)
+CODE_BG = (43, 45, 49)
+CODE_BORDER = (30, 31, 34)
+QUOTE_BAR = (78, 80, 88)
+SPOILER_BG = (65, 67, 74)
+MENTION_BG = (61, 66, 112)      # blurple at 30% over BG
+MENTION_TEXT = (201, 205, 251)
+
+# Layout in Discord's own pixel units; everything is drawn at SCALE× for crispness.
+SCALE = 2
+PAD_Y = 12
+PAD_R = 24
+TEXT_X = 72
+MAX_TEXT_W = 560
+MAX_ATTACHMENT_W = 400
+MAX_ATTACHMENT_H = 300
+MAX_MESSAGE_CHARS = 2000
+MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
+EMOJI_SIZE = 22
+JUMBO_SIZE = 48
+
+TWEMOJI_URL = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72/{}.png"
+CUSTOM_EMOJI_URL = "https://cdn.discordapp.com/emojis/{}.png?size=96"
+
+# Inter + DejaVu Sans Mono are bundled in data/; system fonts are a fallback.
+_FONTS = {
+    "regular": ["Inter-Regular.otf", "DejaVuSans.ttf", "segoeui.ttf", "arial.ttf"],
+    "italic": ["Inter-Italic.otf", "DejaVuSans-Oblique.ttf", "segoeuii.ttf", "ariali.ttf"],
+    "bold": ["Inter-Bold.otf", "DejaVuSans-Bold.ttf", "segoeuib.ttf", "arialbd.ttf"],
+    "bolditalic": ["Inter-BoldItalic.otf", "DejaVuSans-BoldOblique.ttf", "segoeuiz.ttf", "arialbi.ttf"],
+    "semibold": ["Inter-SemiBold.otf", "DejaVuSans-Bold.ttf", "seguisb.ttf", "arialbd.ttf"],
+    "mono": ["DejaVuSansMono.ttf", "consola.ttf", "cour.ttf"],
+}
+_SYSTEM_FONT_DIRS = ["/usr/share/fonts/truetype/dejavu", "C:/Windows/Fonts", "/Library/Fonts"]
 
 
-# ── Theme ─────────────────────────────────────────────────────────────────────
-BG_COLOR = (30, 30, 35)
-BORDER_COLOR = (54, 57, 63)
-ACCENT_COLOR = (88, 101, 242)
-DISPLAY_NAME_COLOR = (255, 255, 255)
-USERNAME_COLOR = (180, 184, 196)
-TEXT_COLOR = (220, 224, 230)
-TIMESTAMP_COLOR = (120, 125, 135)
+# ── Markdown model ───────────────────────────────────────────────────────────
 
-# Layout constants (px)
-CARD_PADDING = 40
-AVATAR_SIZE = 96
-TEXT_GAP = 24
-GAP_AFTER_HEADER = 12
-GAP_BEFORE_FOOTER = 20
-MAX_WIDTH = 1000
-MAX_MESSAGE_CHARS = 1500
-
-_FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
-    "/Library/Fonts/Arial.ttf",
-    "C:/Windows/Fonts/arial.ttf",
-]
-
-_BOLD_FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    "/Library/Fonts/Arial Bold.ttf",
-    "C:/Windows/Fonts/arialbd.ttf",
-]
-
-# Discord markdown we want to strip from message content for image rendering.
-# Order matters: handle code blocks first, then inline code, then the rest.
-_MARKDOWN_PATTERNS = [
-    (re.compile(r"```.*?```", re.DOTALL), ""),     # fenced code blocks
-    (re.compile(r"`[^`]*`"), ""),                   # inline code
-    (re.compile(r"\*\*\*(.+?)\*\*\*"), r"\1"),     # ***bold italic***
-    (re.compile(r"\*\*(.+?)\*\*"), r"\1"),          # **bold**
-    (re.compile(r"__(.+?)__"), r"\1"),              # __underline__
-    (re.compile(r"\*(.+?)\*"), r"\1"),              # *italic*
-    (re.compile(r"_(.+?)_"), r"\1"),                # _italic_
-    (re.compile(r"~~(.+?)~~"), r"\1"),              # ~~strikethrough~~
-    (re.compile(r"\|\|(.+?)\|\|"), r"\1"),          # ||spoiler||
-]
+@dataclass(frozen=True)
+class Style:
+    bold: bool = False
+    italic: bool = False
+    underline: bool = False
+    strike: bool = False
+    code: bool = False
+    spoiler: bool = False
+    link: bool = False
+    size: int = 16
+    color: Optional[Tuple[int, int, int]] = None
 
 
-def _strip_markdown(text: str) -> str:
-    for pattern, replacement in _MARKDOWN_PATTERNS:
-        text = pattern.sub(replacement, text)
-    return text
+@dataclass
+class Run:
+    kind: str                      # "text" | "emoji" | "mention"
+    text: str
+    style: Style
+    emoji_key: Optional[str] = None  # cache key → URL
+    color: Optional[Tuple[int, int, int]] = None  # role mention colour
 
+
+@dataclass
+class Block:
+    kind: str                      # "para" | "quote" | "list" | "code" | "subtext"
+    runs: List[Run]
+    code: str = ""
+
+
+_INLINE = re.compile(
+    r"(?P<code>`(?P<code_body>[^`]+)`)"
+    r"|(?P<custom><(?P<anim>a?):(?P<ename>\w+):(?P<eid>\d+)>)"
+    r"|(?P<umention><@!?(?P<uid>\d+)>)"
+    r"|(?P<rmention><@&(?P<rid>\d+)>)"
+    r"|(?P<cmention><#(?P<cid>\d+)>)"
+    r"|(?P<slash></(?P<slash_name>[\w -]+):\d+>)"
+    r"|(?P<ts><t:(?P<ts_val>-?\d+)(?::(?P<ts_fmt>[tTdDfFR]))?>)"
+    r"|(?P<everyone>@(?:everyone|here)\b)"
+    r"|(?P<mlink>\[(?P<ml_text>[^\]]+)\]\(<?(?P<ml_url>https?://[^\s)>]+)>?\))"
+    r"|(?P<url><?https?://[^\s<>]+[^\s<>.,:;\"')\]]>?)"
+    r"|(?P<bi>\*\*\*(?P<bi_body>.+?)\*\*\*)"
+    r"|(?P<b>\*\*(?P<b_body>.+?)\*\*)"
+    r"|(?P<u>__(?P<u_body>.+?)__)"
+    r"|(?P<i1>\*(?P<i1_body>[^*\s](?:.*?[^*\s])?)\*)"
+    r"|(?P<i2>\b_(?P<i2_body>.+?)_\b)"
+    r"|(?P<s>~~(?P<s_body>.+?)~~)"
+    r"|(?P<sp>\|\|(?P<sp_body>.+?)\|\|)"
+    r"|(?P<esc>\\(?P<esc_ch>[\\*_~`|>#\-]))",
+    re.DOTALL,
+)
+
+
+def _twemoji_key(e: str) -> str:
+    cps = [ord(c) for c in e]
+    if 0x200D not in cps:
+        cps = [c for c in cps if c != 0xFE0F]
+    return "tw:" + "-".join(f"{c:x}" for c in cps)
+
+
+def _emoji_url(key: str) -> str:
+    kind, value = key.split(":", 1)
+    return TWEMOJI_URL.format(value) if kind == "tw" else CUSTOM_EMOJI_URL.format(value)
+
+
+class MessageParser:
+    """Turns Discord message markdown into blocks of styled runs."""
+
+    def __init__(self, message: discord.Message, tz):
+        self.guild: Optional[discord.Guild] = message.guild
+        self.tz = tz
+        self.users = {u.id: u for u in getattr(message, "mentions", [])}
+
+    def _user_name(self, uid: int) -> str:
+        member = self.guild.get_member(uid) if self.guild else None
+        user = member or self.users.get(uid)
+        return f"@{user.display_name}" if user else "@unknown-user"
+
+    def _role(self, rid: int):
+        role = self.guild.get_role(rid) if self.guild else None
+        if role is None:
+            return "@deleted-role", None
+        return f"@{role.name}", (role.color.to_rgb() if role.color.value else None)
+
+    def _channel_name(self, cid: int) -> str:
+        ch = self.guild.get_channel_or_thread(cid) if self.guild else None
+        return f"#{ch.name}" if ch else "#unknown"
+
+    def _timestamp(self, value: int, fmt: Optional[str]) -> str:
+        try:
+            dt = datetime.fromtimestamp(value, dt_timezone.utc).astimezone(self.tz)
+        except (OverflowError, OSError, ValueError):
+            return str(value)
+        return {
+            "t": dt.strftime("%H:%M"),
+            "T": dt.strftime("%H:%M:%S"),
+            "d": dt.strftime("%d/%m/%Y"),
+            "D": dt.strftime("%d %B %Y"),
+            "F": dt.strftime("%A, %d %B %Y %H:%M"),
+            "R": dt.strftime("%d/%m/%Y %H:%M"),
+        }.get(fmt or "f", dt.strftime("%d %B %Y %H:%M"))
+
+    def inline(self, text: str, style: Style) -> List[Run]:
+        runs: List[Run] = []
+        pos = 0
+        for m in _INLINE.finditer(text):
+            self._plain(text[pos:m.start()], style, runs)
+            pos = m.end()
+            g = m.lastgroup
+            if g == "code":
+                runs.append(Run("text", m["code_body"], replace(style, code=True)))
+            elif g == "custom":
+                runs.append(Run("emoji", f":{m['ename']}:", style, emoji_key=f"cu:{m['eid']}"))
+            elif g == "umention":
+                runs.append(Run("mention", self._user_name(int(m["uid"])), style))
+            elif g == "rmention":
+                name, colour = self._role(int(m["rid"]))
+                runs.append(Run("mention", name, style, color=colour))
+            elif g == "cmention":
+                runs.append(Run("mention", self._channel_name(int(m["cid"])), style))
+            elif g == "slash":
+                runs.append(Run("mention", f"/{m['slash_name']}", style))
+            elif g == "everyone":
+                runs.append(Run("mention", m.group(0), style))
+            elif g == "ts":
+                runs.append(Run("text", self._timestamp(int(m["ts_val"]), m["ts_fmt"]), replace(style, code=True)))
+            elif g == "mlink":
+                runs.extend(self.inline(m["ml_text"], replace(style, link=True)))
+            elif g == "url":
+                runs.append(Run("text", m.group(0).strip("<>"), replace(style, link=True)))
+            elif g == "bi":
+                runs.extend(self.inline(m["bi_body"], replace(style, bold=True, italic=True)))
+            elif g == "b":
+                runs.extend(self.inline(m["b_body"], replace(style, bold=True)))
+            elif g == "u":
+                runs.extend(self.inline(m["u_body"], replace(style, underline=True)))
+            elif g in ("i1", "i2"):
+                runs.extend(self.inline(m[f"{g}_body"], replace(style, italic=True)))
+            elif g == "s":
+                runs.extend(self.inline(m["s_body"], replace(style, strike=True)))
+            elif g == "sp":
+                runs.extend(self.inline(m["sp_body"], replace(style, spoiler=True)))
+            elif g == "esc":
+                self._plain(m["esc_ch"], style, runs)
+        self._plain(text[pos:], style, runs)
+        return runs
+
+    @staticmethod
+    def _plain(text: str, style: Style, runs: List[Run]):
+        if not text:
+            return
+        pos = 0
+        for e in emoji_lib.emoji_list(text):
+            if e["match_start"] > pos:
+                runs.append(Run("text", text[pos:e["match_start"]], style))
+            runs.append(Run("emoji", e["emoji"], style, emoji_key=_twemoji_key(e["emoji"])))
+            pos = e["match_end"]
+        if pos < len(text):
+            runs.append(Run("text", text[pos:], style))
+
+    def blocks(self, content: str) -> List[Block]:
+        out: List[Block] = []
+        parts = re.split(r"```(?:[\w+-]*\n)?(.*?)```", content, flags=re.DOTALL)
+        for i, part in enumerate(parts):
+            if i % 2 == 1:
+                out.append(Block("code", [], code=part.strip("\n")))
+                continue
+            if i > 0:
+                part = part.lstrip("\n")
+            if i < len(parts) - 1:
+                part = part.rstrip("\n")
+            for line in part.split("\n"):
+                if not line.strip():
+                    if out and out[-1].runs:
+                        out.append(Block("para", []))  # blank line spacer
+                    continue
+                if m := re.match(r"^(#{1,3}) (.+)$", line):
+                    size = {1: 24, 2: 20, 3: 16}[len(m.group(1))]
+                    out.append(Block("para", self.inline(m.group(2), Style(bold=True, size=size))))
+                elif m := re.match(r"^-# (.+)$", line):
+                    out.append(Block("subtext", self.inline(m.group(1), Style(size=13, color=MUTED))))
+                elif m := re.match(r"^>>?>? ?(.*)$", line):
+                    out.append(Block("quote", self.inline(m.group(1), Style())))
+                elif m := re.match(r"^\s*[-*] (.+)$", line):
+                    out.append(Block("list", self.inline(m.group(1), Style())))
+                else:
+                    out.append(Block("para", self.inline(line, Style())))
+        while out and out[-1].kind == "para" and not out[-1].runs:
+            out.pop()
+        return out
+
+
+# ── Cog ──────────────────────────────────────────────────────────────────────
 
 class Quotes(commands.Cog):
-    """Turn Discord messages into shareable quote-card images."""
+    """Turn messages into images that look just like a Discord message."""
 
     def __init__(self, bot: Red):
         self.bot = bot
-        self.session: aiohttp.ClientSession | None = None
         self.context_command = None
+        self.config = Config.get_conf(self, identifier=7319204856, force_registration=True)
+        self.config.register_guild(timezone="UTC")
+        self.session: Optional[aiohttp.ClientSession] = None
+        self._emoji_cache: "OrderedDict[str, Optional[bytes]]" = OrderedDict()
 
-    def cog_unload(self):
-        if self.session and not self.session.closed:
-            self.bot.loop.create_task(self.session.close())
+    async def cog_load(self):
+        self.session = aiohttp.ClientSession(headers={"User-Agent": "AriaCogs-Quotes/2.0"})
+
+    async def cog_unload(self):
+        if self.session:
+            await self.session.close()
         if self.context_command is not None:
-            cmd = self.context_command
-            self.bot.tree.remove_command(cmd.name, type=cmd.type)
+            self.bot.tree.remove_command(self.context_command.name, type=self.context_command.type)
             self.context_command = None
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        if self.session is None or self.session.closed:
-            self.session = aiohttp.ClientSession()
-        return self.session
+    async def red_delete_data_for_user(self, **kwargs):
+        return  # nothing stored about users
 
-    # ── Font helpers ──────────────────────────────────────────────────────────
-    @staticmethod
-    def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-        candidates = _BOLD_FONT_CANDIDATES if bold else _FONT_CANDIDATES
-        for path in candidates:
-            if os.path.exists(path):
-                try:
-                    return ImageFont.truetype(path, size)
-                except Exception:
-                    continue
-        # Pillow >=10 ships a scalable default font
+    # ── Fonts ────────────────────────────────────────────────────────────────
+    @functools.lru_cache(maxsize=128)
+    def _font(self, role: str, size: int) -> ImageFont.FreeTypeFont:
+        dirs = [str(bundled_data_path(self))] + _SYSTEM_FONT_DIRS
+        for name in _FONTS[role]:
+            for d in dirs:
+                path = os.path.join(d, name)
+                if os.path.exists(path):
+                    try:
+                        return ImageFont.truetype(path, size)
+                    except OSError:
+                        continue
         return ImageFont.load_default(size)
 
-    # ── Image helpers ─────────────────────────────────────────────────────────
-    @staticmethod
-    def _circular_avatar(image: Image.Image, size: int) -> Image.Image:
-        img = image.convert("RGBA").resize((size, size), Image.LANCZOS)
-        mask = Image.new("L", (size, size), 0)
-        ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
-        out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        out.paste(img, (0, 0), mask)
-        # Thin accent ring
-        ring = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        ImageDraw.Draw(ring).ellipse(
-            (0, 0, size - 1, size - 1), outline=ACCENT_COLOR + (255,), width=4
-        )
-        out.alpha_composite(ring)
-        return out
+    def _style_font(self, style: Style) -> ImageFont.FreeTypeFont:
+        size = style.size * SCALE
+        if style.code:
+            return self._font("mono", int(size * 0.85))
+        if style.bold and style.italic:
+            return self._font("bolditalic", size)
+        if style.bold:
+            return self._font("bold", size)
+        if style.italic:
+            return self._font("italic", size)
+        return self._font("regular", size)
+
+    def _mention_font(self, style: Style) -> ImageFont.FreeTypeFont:
+        return self._font("bold" if style.bold else "semibold", style.size * SCALE)
+
+    # ── Network ──────────────────────────────────────────────────────────────
+    async def _fetch(self, url: str) -> Optional[bytes]:
+        try:
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status == 200:
+                    return await resp.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+        return None
+
+    async def _emoji_images(self, keys) -> Dict[str, Optional[bytes]]:
+        missing = [k for k in set(keys) if k not in self._emoji_cache]
+        results = await asyncio.gather(*(self._fetch(_emoji_url(k)) for k in missing))
+        for k, data in zip(missing, results):
+            self._emoji_cache[k] = data
+            while len(self._emoji_cache) > 500:
+                self._emoji_cache.popitem(last=False)
+        return {k: self._emoji_cache.get(k) for k in keys}
 
     @staticmethod
-    def _rounded_mask(size: tuple[int, int], radius: int) -> Image.Image:
-        mask = Image.new("L", size, 0)
-        ImageDraw.Draw(mask).rounded_rectangle(
-            (0, 0, size[0] - 1, size[1] - 1), radius=radius, fill=255
-        )
-        return mask
+    def _image_attachment(message: discord.Message) -> Optional[discord.Attachment]:
+        for a in message.attachments:
+            if (a.content_type or "").startswith("image/") and a.size <= MAX_ATTACHMENT_BYTES:
+                return a
+        return None
 
-    @classmethod
-    def _wrap_text(
-        cls, draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int
-    ) -> list[str]:
-        words = text.split()
-        if not words:
-            return []
-        lines: list[str] = []
-        current = words[0]
-        for word in words[1:]:
-            candidate = f"{current} {word}"
-            if draw.textlength(candidate, font=font) <= max_width:
-                current = candidate
-            else:
-                lines.append(current)
-                current = word
-        lines.append(current)
-        return lines
-
-    # ── Network ───────────────────────────────────────────────────────────────
-    async def _fetch_avatar(self, user: discord.abc.User) -> Image.Image:
-        url = user.display_avatar.with_size(256).url
-        session = await self._get_session()
-        headers = {"User-Agent": "RedCogs-Quotes/1.0"}
-        async with session.get(url, headers=headers) as resp:
-            resp.raise_for_status()
-            data = await resp.read()
-        return Image.open(io.BytesIO(data))
+    async def _guild_tz(self, guild: Optional[discord.Guild]):
+        name = await self.config.guild(guild).timezone() if guild else "UTC"
+        if ZoneInfo and name != "UTC":
+            try:
+                return ZoneInfo(name)
+            except (ZoneInfoNotFoundError, ValueError):
+                pass
+        return dt_timezone.utc
 
     # ── Rendering ────────────────────────────────────────────────────────────
-    async def _render_quote(
-        self,
-        message: discord.Message,
-        author: discord.abc.User,
-    ) -> io.BytesIO:
-        display_name = author.display_name or author.name
-        username = f"(@{author.name})"
-        created = message.created_at
-        timestamp = created.strftime("%b %d, %Y")
+    async def _render_quote(self, message: discord.Message, author: discord.abc.User) -> io.BytesIO:
+        tz = await self._guild_tz(message.guild)
+        blocks = MessageParser(message, tz).blocks(message.content[:MAX_MESSAGE_CHARS])
 
-        # Clean message content (strip Discord markdown)
-        content = _strip_markdown(message.clean_content)
-        if len(content) > MAX_MESSAGE_CHARS:
-            content = content[: MAX_MESSAGE_CHARS - 1] + "…"
+        keys = [r.emoji_key for b in blocks for r in b.runs if r.kind == "emoji"]
+        emoji_bytes = await self._emoji_images(keys) if keys else {}
 
-        fonts = {
-            "display": self._load_font(34, bold=True),
-            "username": self._load_font(24),
-            "text": self._load_font(28),
-            "timestamp": self._load_font(20),
-        }
+        avatar_bytes = await author.display_avatar.replace(size=128, static_format="png").read()
+        attachment_bytes = None
+        attachment = self._image_attachment(message)
+        if attachment:
+            try:
+                attachment_bytes = await attachment.read()
+            except discord.HTTPException:
+                attachment_bytes = None
 
-        avatar = await self._fetch_avatar(author)
-        avatar_img = self._circular_avatar(avatar, AVATAR_SIZE)
+        # Pillow work is CPU-bound and blocking; keep it off the event loop.
+        return await asyncio.get_running_loop().run_in_executor(
+            None,
+            functools.partial(self._draw, message, author, blocks, emoji_bytes, avatar_bytes, attachment_bytes, tz),
+        )
 
-        # Measure text block first to size the canvas.
-        probe = Image.new("RGB", (1, 1))
-        draw = ImageDraw.Draw(probe)
-        text_area_width = MAX_WIDTH - (CARD_PADDING * 2) - AVATAR_SIZE - TEXT_GAP
-
-        wrapped = []
-        for paragraph in content.split("\n"):
-            if paragraph.strip() == "":
-                wrapped.append("")
+    def _layout(self, blocks: List[Block], emojis: Dict[str, Image.Image], jumbo: bool):
+        """Wrap each block's runs into lines of (kind, text, style, width, run) pieces."""
+        S = SCALE
+        probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        laid = []
+        for block in blocks:
+            indent = {"quote": 12, "list": 20}.get(block.kind, 0) * S
+            max_w = MAX_TEXT_W * S - indent
+            if block.kind == "code":
+                font = self._font("mono", int(14 * S * 0.95))
+                lines = []
+                for raw in block.code.split("\n"):
+                    line = ""
+                    for ch in raw:
+                        if probe.textlength(line + ch, font=font) > max_w - 20 * S:
+                            lines.append(line)
+                            line = ""
+                        line += ch
+                    lines.append(line)
+                laid.append((block, lines, indent, font))
                 continue
-            wrapped.extend(self._wrap_text(draw, paragraph, fonts["text"], text_area_width))
 
-        line_height = fonts["text"].size + 6
-        measured = len(wrapped) * line_height
-        footer_height = fonts["timestamp"].size + 8
-        card_width = MAX_WIDTH
-        card_height = (
-            CARD_PADDING
-            + AVATAR_SIZE
-            + GAP_AFTER_HEADER
-            + max(measured, 0)
-            + GAP_BEFORE_FOOTER
-            + footer_height
-            + CARD_PADDING
+            pieces = []
+            for run in block.runs:
+                if run.kind == "emoji" and run.emoji_key in emojis:
+                    size = (JUMBO_SIZE if jumbo else EMOJI_SIZE) * S
+                    pieces.append(("emoji", run.text, run.style, size + 2 * S, run))
+                elif run.kind == "mention":
+                    w = probe.textlength(run.text, font=self._mention_font(run.style)) + 4 * S
+                    pieces.append(("mention", run.text, run.style, w, run))
+                else:  # text, or an emoji we couldn't fetch (drawn as text)
+                    f = self._style_font(run.style)
+                    words = [run.text] if run.style.code else re.split(r"(\s+)", run.text)
+                    for word in words:
+                        if word:
+                            pieces.append(("text", word, run.style, probe.textlength(word, font=f), run))
+
+            lines: List[List[tuple]] = [[]]
+            x = 0
+            for kind, text, style, w, run in pieces:
+                is_space = kind == "text" and text.isspace()
+                if is_space and not lines[-1]:
+                    continue
+                if x + w > max_w and lines[-1]:
+                    if is_space:
+                        continue
+                    lines.append([])
+                    x = 0
+                if kind == "text" and w > max_w:  # one very long word: hard-break it
+                    f = self._style_font(style)
+                    chunk = ""
+                    for ch in text:
+                        if chunk and probe.textlength(chunk + ch, font=f) > max_w - x:
+                            lines[-1].append(("text", chunk, style, probe.textlength(chunk, font=f), run))
+                            lines.append([])
+                            x, chunk = 0, ""
+                        chunk += ch
+                    text, w = chunk, probe.textlength(chunk, font=f)
+                lines[-1].append((kind, text, style, w, run))
+                x += w
+            laid.append((block, lines, indent, None))
+        return laid
+
+    @staticmethod
+    def _line_height(line, block: Block) -> int:
+        S = SCALE
+        if not line:
+            return 22 * S
+        if block.kind == "subtext":
+            return int(13 * 1.35 * S)
+        h = int(max(p[2].size for p in line) * 1.375 * S)
+        emoji_w = [p[3] for p in line if p[0] == "emoji"]
+        if emoji_w:
+            h = max(h, int(max(emoji_w) + 2 * S))
+        return h
+
+    def _draw(self, message, author, blocks, emoji_bytes, avatar_bytes, attachment_bytes, tz) -> io.BytesIO:
+        S = SCALE
+        emojis: Dict[str, Image.Image] = {}
+        for k, data in emoji_bytes.items():
+            if data:
+                try:
+                    emojis[k] = Image.open(io.BytesIO(data)).convert("RGBA")
+                except Exception:
+                    pass
+
+        # Jumbo emoji when the message is nothing but (≤27) emoji, like Discord.
+        all_runs = [r for b in blocks for r in b.runs]
+        emoji_runs = [r for r in all_runs if r.kind == "emoji"]
+        jumbo = (
+            0 < len(emoji_runs) <= 27
+            and all(b.kind == "para" for b in blocks)
+            and all(r.kind == "emoji" or (r.kind == "text" and not r.text.strip()) for r in all_runs)
         )
+        laid = self._layout(blocks, emojis, jumbo)
 
-        # Build the card
-        card = Image.new("RGBA", (card_width, card_height), BG_COLOR + (255,))
-        canvas = ImageDraw.Draw(card)
+        # ── Header measurements ──
+        name_font = self._font("semibold", 16 * S)
+        time_font = self._font("regular", 12 * S)
+        tag_font = self._font("semibold", 10 * S)
+        probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        name = author.display_name or author.name
+        colour = getattr(author, "color", None)
+        name_colour = colour.to_rgb() if colour is not None and colour.value else NAME
+        stamp = message.created_at.astimezone(tz).strftime("%d/%m/%Y %H:%M")
+        is_bot = bool(getattr(author, "bot", False))
+        name_w = probe.textlength(name, font=name_font)
+        tag_w = (probe.textlength("APP", font=tag_font) + 8 * S) if is_bot else 0
+        header_w = name_w + 4 * S + (tag_w + 4 * S if is_bot else 0) + probe.textlength(stamp, font=time_font)
 
-        # Border
-        canvas.rounded_rectangle(
-            (0, 0, card_width - 1, card_height - 1),
-            radius=24,
-            outline=BORDER_COLOR,
-            width=2,
-        )
+        # ── Body measurements ──
+        body_h, body_w = 0, 0
+        for block, lines, indent, font in laid:
+            if block.kind == "code":
+                body_h += len(lines) * int(font.size * 1.4) + 24 * S
+                body_w = max(body_w, MAX_TEXT_W * S)
+            else:
+                for line in lines:
+                    body_h += self._line_height(line, block)
+                    body_w = max(body_w, indent + sum(p[3] for p in line))
 
-        # Avatar
-        card.paste(
-            avatar_img,
-            (CARD_PADDING, CARD_PADDING),
-            avatar_img,
-        )
+        attached = None
+        if attachment_bytes:
+            try:
+                attached = Image.open(io.BytesIO(attachment_bytes)).convert("RGBA")
+                attached.thumbnail((MAX_ATTACHMENT_W * S, MAX_ATTACHMENT_H * S), Image.LANCZOS)
+            except Exception:
+                attached = None
+        if attached is not None:
+            body_h += attached.height + (4 * S if laid else 0)
+            body_w = max(body_w, attached.width)
 
-        # Header text (right of avatar, vertically centered with it)
-        header_x = CARD_PADDING + AVATAR_SIZE + TEXT_GAP
-        display_h = fonts["display"].size
-        # Compute inline layout: "DisplayName (@username)"
-        display_w = canvas.textlength(display_name, font=fonts["display"])
-        username_x = header_x + display_w + 10
-        baseline = fonts["display"].size - fonts["username"].size
-        header_y = CARD_PADDING + (AVATAR_SIZE - display_h) // 2
+        width = int(TEXT_X * S + max(header_w, body_w) + PAD_R * S)
+        height = int(PAD_Y * S + 22 * S + body_h + PAD_Y * S)
+        card = Image.new("RGBA", (width, height), BG + (255,))
+        draw = ImageDraw.Draw(card)
 
-        canvas.text((header_x, header_y), display_name, font=fonts["display"], fill=DISPLAY_NAME_COLOR)
-        canvas.text(
-            (username_x, header_y + baseline),
-            username,
-            font=fonts["username"],
-            fill=USERNAME_COLOR,
-        )
+        # ── Avatar (anti-aliased circle) ──
+        size = 40 * S
+        av = ImageOps.fit(Image.open(io.BytesIO(avatar_bytes)).convert("RGBA"), (size, size), Image.LANCZOS)
+        mask = Image.new("L", (size * 4, size * 4), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+        card.paste(av, (16 * S, PAD_Y * S + 2 * S), mask.resize((size, size), Image.LANCZOS))
 
-        # Quote body
-        body_y = CARD_PADDING + AVATAR_SIZE + GAP_AFTER_HEADER
-        for line in wrapped:
-            if line:
-                canvas.text((header_x, body_y), line, font=fonts["text"], fill=TEXT_COLOR)
-            body_y += line_height
+        # ── Header ──
+        x, y = TEXT_X * S, PAD_Y * S
+        baseline = y + 17 * S
+        draw.text((x, baseline), name, font=name_font, fill=name_colour, anchor="ls")
+        x += name_w + 4 * S
+        if is_bot:
+            draw.rounded_rectangle((x, baseline - 13 * S, x + tag_w, baseline + 2 * S), radius=3 * S, fill=BLURPLE)
+            draw.text((x + 4 * S, baseline - 1 * S), "APP", font=tag_font, fill=(255, 255, 255), anchor="ls")
+            x += tag_w + 4 * S
+        draw.text((x + 4 * S, baseline - 1 * S), stamp, font=time_font, fill=MUTED, anchor="ls")
 
-        # Timestamp footer
-        footer_y = card_height - CARD_PADDING - footer_height + 4
-        canvas.text(
-            (CARD_PADDING, footer_y),
-            timestamp,
-            font=fonts["timestamp"],
-            fill=TIMESTAMP_COLOR,
-        )
+        # ── Body ──
+        y += 22 * S
+        for block, lines, indent, font in laid:
+            if block.kind == "code":
+                lh = int(font.size * 1.4)
+                box_h = len(lines) * lh + 16 * S
+                y += 4 * S
+                draw.rounded_rectangle(
+                    (TEXT_X * S, y, TEXT_X * S + MAX_TEXT_W * S, y + box_h),
+                    radius=4 * S, fill=CODE_BG, outline=CODE_BORDER, width=S,
+                )
+                ty = y + 8 * S
+                for line in lines:
+                    draw.text((TEXT_X * S + 10 * S, ty + int(lh * 0.78)), line, font=font, fill=TEXT, anchor="ls")
+                    ty += lh
+                y += box_h + 4 * S
+                continue
 
-        # Apply rounded-corner mask to the whole card
-        mask = self._rounded_mask((card_width, card_height), 24)
-        rounded = Image.new("RGBA", (card_width, card_height), (0, 0, 0, 0))
-        rounded.paste(card, (0, 0), mask)
+            block_top = y
+            for li, line in enumerate(lines):
+                lh = self._line_height(line, block)
+                base = y + int(lh * 0.75)
+                x = TEXT_X * S + indent
+                if block.kind == "list" and li == 0:
+                    draw.text((TEXT_X * S + 6 * S, base), "•", font=self._font("regular", 16 * S), fill=TEXT, anchor="ls")
+                for kind, text, style, w, run in line:
+                    top, bottom = base - int(style.size * S * 0.95), base + int(style.size * S * 0.3)
+                    if kind == "emoji":
+                        esize = int(w - 2 * S)
+                        img = emojis[run.emoji_key].resize((esize, esize), Image.LANCZOS)
+                        card.alpha_composite(img, (int(x + S), int(y + (lh - esize) / 2)))
+                    elif kind == "mention":
+                        fg = run.color or MENTION_TEXT
+                        bg = tuple(int(c * 0.15 + b * 0.85) for c, b in zip(run.color, BG)) if run.color else MENTION_BG
+                        draw.rounded_rectangle((x, top, x + w, bottom), radius=3 * S, fill=bg)
+                        draw.text((x + 2 * S, base), text, font=self._mention_font(style), fill=fg, anchor="ls")
+                    else:
+                        fg = LINK if style.link else (style.color or TEXT)
+                        if style.code and not text.isspace():
+                            draw.rounded_rectangle((x - S, top, x + w + S, bottom), radius=3 * S, fill=CODE_BG)
+                        if style.spoiler:
+                            draw.rectangle((x, top, x + w, bottom), fill=SPOILER_BG)
+                        draw.text((x, base), text, font=self._style_font(style), fill=fg, anchor="ls")
+                        if style.underline:
+                            draw.line((x, base + 2 * S, x + w, base + 2 * S), fill=fg, width=S)
+                        if style.strike:
+                            mid = base - int(style.size * S * 0.3)
+                            draw.line((x, mid, x + w, mid), fill=fg, width=S)
+                    x += w
+                y += lh
+            if block.kind == "quote":
+                draw.rounded_rectangle((TEXT_X * S, block_top, TEXT_X * S + 4 * S, y), radius=2 * S, fill=QUOTE_BAR)
+
+        if attached is not None:
+            if laid:
+                y += 4 * S
+            mask = Image.new("L", attached.size, 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, attached.width - 1, attached.height - 1), radius=8 * S, fill=255)
+            card.paste(attached, (TEXT_X * S, int(y)), mask)
 
         buffer = io.BytesIO()
-        rounded.save(buffer, format="PNG")
+        card.convert("RGB").save(buffer, format="PNG", optimize=True)
         buffer.seek(0)
         return buffer
 
+    # ── Settings ─────────────────────────────────────────────────────────────
+    @commands.guild_only()
+    @commands.admin_or_permissions(manage_guild=True)
+    @commands.group(name="quoteset")
+    async def quoteset(self, ctx: commands.Context):
+        """Quote image settings."""
+
+    @quoteset.command(name="timezone", aliases=["tz"])
+    async def quoteset_timezone(self, ctx: commands.Context, timezone: Optional[str] = None):
+        """Show or set the timezone used for times on quote images.
+
+        Use an IANA name like `Europe/London` or `America/New_York`.
+        """
+        if timezone is None:
+            return await ctx.send(f"🕒 Quote times use **{await self.config.guild(ctx.guild).timezone()}**.")
+        if timezone.upper() == "UTC":
+            timezone = "UTC"
+        else:
+            try:
+                ZoneInfo(timezone)
+            except (ZoneInfoNotFoundError, ValueError, TypeError):
+                return await ctx.send(
+                    "❌ Unknown timezone. Use a name like `Europe/London` — "
+                    "<https://en.wikipedia.org/wiki/List_of_tz_database_time_zones>"
+                )
+        await self.config.guild(ctx.guild).timezone.set(timezone)
+        await ctx.send(f"✅ Quote times now use **{timezone}**.")
+
+    def _has_quotable(self, message: discord.Message) -> bool:
+        return bool(message.content.strip()) or self._image_attachment(message) is not None
+
     # ── Prefix command ───────────────────────────────────────────────────────
     @commands.command(name="quote")
-    async def quote(self, ctx: commands.Context):
-        """Generate a quote image from the replied message.
+    @commands.bot_has_permissions(attach_files=True)
+    async def quote(self, ctx: commands.Context, message: Optional[discord.Message] = None):
+        """Turn a message into a quote image.
 
-        Usage: reply to a message and run `[p]quote`.
+        Reply to a message and run `[p]quote`, or pass a message link/ID.
         """
-        ref = ctx.message.reference
-        if not ref or not ref.message_id:
-            return await ctx.send("❌ Reply to a message to quote it.")
+        if message is None:
+            ref = ctx.message.reference
+            if ref and isinstance(ref.resolved, discord.Message):
+                message = ref.resolved
+            elif ref and ref.message_id:
+                try:
+                    message = await ctx.channel.fetch_message(ref.message_id)
+                except discord.HTTPException:
+                    return await ctx.send("❌ Couldn't find that message.")
+            else:
+                return await ctx.send("❌ Reply to a message, or give me a message link.")
 
-        try:
-            msg = await ctx.channel.fetch_message(ref.message_id)
-        except (discord.NotFound, discord.Forbidden):
-            return await ctx.send("❌ Couldn't find that message.")
+        if not self._has_quotable(message):
+            return await ctx.send("❌ That message has no text or image to quote.")
 
-        if msg.content.strip() == "":
-            return await ctx.send("❌ That message has no text to quote.")
+        async with ctx.typing():
+            try:
+                buffer = await self._render_quote(message, message.author)
+            except Exception:
+                log.exception("Failed to render quote")
+                return await ctx.send("❌ Something went wrong rendering that quote.")
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Original message", url=message.jump_url))
+        await ctx.send(file=discord.File(buffer, filename="quote.png"), view=view)
 
-        notice = await ctx.send("🎨 Rendering quote…")
-        try:
-            buffer = await self._render_quote(msg, msg.author)
-        except Exception as exc:
-            return await notice.edit(content=f"❌ Failed to render image: {exc}")
-
-        file = discord.File(buffer, filename="quote.png")
-        await notice.delete()
-        await ctx.send(file=file)
-
-    # ── Context menu handler ─────────────────────────────────────────────────────
+    # ── Context menu handler ─────────────────────────────────────────────────
     async def quote_context(self, interaction: discord.Interaction, message: discord.Message):
         """Right-click/long-press any message → Apps → Quote."""
-        await interaction.response.defer(ephemeral=False)
-
-        if message.content.strip() == "":
-            return await interaction.followup.send(
-                "❌ That message has no text to quote.", ephemeral=True
-            )
-
+        if not self._has_quotable(message):
+            return await interaction.response.send_message("❌ That message has no text or image to quote.", ephemeral=True)
+        await interaction.response.defer(thinking=True)
         try:
             buffer = await self._render_quote(message, message.author)
-        except aiohttp.ClientError as exc:
-            return await interaction.followup.send(f"❌ Failed to fetch avatar: {exc}", ephemeral=True)
-        except Exception as exc:
-            return await interaction.followup.send(f"❌ Failed to render image: {exc}", ephemeral=True)
-
-        file = discord.File(buffer, filename="quote.png")
-        await interaction.followup.send(file=file)
+        except Exception:
+            log.exception("Failed to render quote")
+            return await interaction.followup.send("❌ Something went wrong rendering that quote.", ephemeral=True)
+        view = discord.ui.View()
+        view.add_item(discord.ui.Button(label="Original message", url=message.jump_url))
+        await interaction.followup.send(file=discord.File(buffer, filename="quote.png"), view=view)

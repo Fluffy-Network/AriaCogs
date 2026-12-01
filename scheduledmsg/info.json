@@ -2,17 +2,19 @@
     "author": [
         "Red Cogs"
     ],
-    "install_msg": "Thanks for installing ScheduledMessage! Use `[p]schedule` or `[p]sm` to get started. Example: `[p]sm #general 0200 Hey Early Birds!` — supports recurring messages, embeds, and role pings!",
+    "install_msg": "Thanks for installing ScheduledMessage! Example: `[p]sm #general tomorrow 9am Good morning!`. Set your server's timezone with `[p]sm timezone Europe/London`.",
     "name": "ScheduledMessage",
     "short": "Schedule messages to be sent later",
-    "description": "Schedule one-time or recurring messages to be sent in specific channels at specific times. Supports embeds, role pings, multiple time formats, and persistent storage.",
+    "description": "Schedule one-time or recurring (daily, weekdays, weekly, monthly) messages in specific channels, with per-server timezones, embeds, silent messages, pausing and previews.",
     "tags": [
         "utility",
         "schedule",
         "messages",
         "timer"
     ],
-    "requirements": [],
+    "requirements": [
+        "tzdata"
+    ],
     "hidden": false,
     "disabled": false,
     "min_bot_version": "3.5.0",

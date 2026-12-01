@@ -1,402 +1,400 @@
-import asyncio
-import calendar
-import discord
-import re
-from datetime import datetime, timedelta
-from typing import Optional, Tuple
+from __future__ import annotations
 
-from redbot.core import commands, Config
+import asyncio
+import logging
+from datetime import timedelta
+from typing import Optional
+
+import discord
+from discord import app_commands
+from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.utils.chat_formatting import pagify
+from redbot.core.utils.menus import menu
+
+from .timeutils import (
+    FORMAT_HELP,
+    RECURRENCES,
+    advance_past,
+    drop_tokens,
+    get_tz,
+    parse_iso,
+    parse_when,
+    tz_name,
+    utcnow,
+)
+
+log = logging.getLogger("red.ariacogs.reminders")
+
+MAX_REMINDERS = 25
+CHECK_INTERVAL = 15
+SNOOZE_OPTIONS = (("10m", 10), ("1h", 60), ("1d", 1440))
+
+
+class SnoozeView(discord.ui.View):
+    """Buttons attached to a fired reminder: snooze it, or dismiss the buttons."""
+
+    def __init__(self, cog: "Reminders", user_id: int, reminder: dict):
+        super().__init__(timeout=3600)
+        self.cog = cog
+        self.user_id = user_id
+        self.reminder = reminder
+        self.message: Optional[discord.Message] = None
+        for label, minutes in SNOOZE_OPTIONS:
+            button = discord.ui.Button(label=f"Snooze {label}", emoji="💤", style=discord.ButtonStyle.secondary)
+            button.callback = self._make_callback(minutes)
+            self.add_item(button)
+
+    def _make_callback(self, minutes: int):
+        async def callback(interaction: discord.Interaction):
+            when = utcnow() + timedelta(minutes=minutes)
+            rid = await self.cog.add_reminder(
+                self.user_id,
+                self.reminder["content"],
+                when,
+                channel_id=self.reminder.get("channel_id"),
+                guild_id=self.reminder.get("guild_id"),
+            )
+            if rid is None:
+                return await interaction.response.send_message(
+                    f"❌ You already have {MAX_REMINDERS} reminders.", ephemeral=True
+                )
+            self.stop()
+            await interaction.response.edit_message(view=None)
+            await interaction.followup.send(
+                f"💤 Snoozed — I'll remind you again {discord.utils.format_dt(when, 'R')} (ID `{rid}`).",
+                ephemeral=interaction.guild is not None,
+            )
+
+        return callback
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("That's not your reminder.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
 
 
 class Reminders(commands.Cog):
-    """Set personal reminders that DM you or ping you in a channel."""
+    """Personal reminders that DM you or ping you in a channel."""
 
     def __init__(self, bot: Red):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=1029384756, force_registration=True)
+        self.config.register_user(reminders=[], timezone="UTC")
+        self._task: Optional[asyncio.Task] = None
 
-        default_user = {
-            "reminders": []
-        }
+    async def cog_load(self):
+        self._task = asyncio.create_task(self._scheduler_loop())
 
-        self.config.register_user(**default_user)
-        self.scheduler_task = asyncio.create_task(self.scheduler_loop())
+    async def cog_unload(self):
+        if self._task:
+            self._task.cancel()
 
-    def cog_unload(self):
-        self.scheduler_task.cancel()
+    async def red_delete_data_for_user(self, *, requester, user_id: int):
+        await self.config.user_from_id(user_id).clear()
 
-    async def scheduler_loop(self):
-        """Background loop that checks for due reminders every 15 seconds."""
-        await self.bot.wait_until_ready()
+    # ── Scheduler ────────────────────────────────────────────────────────────
+
+    async def _scheduler_loop(self):
+        await self.bot.wait_until_red_ready()
         while True:
             try:
-                await self.check_reminders()
-            except Exception as e:
-                print(f"[Reminders] Error in scheduler loop: {e}")
-            await asyncio.sleep(15)
+                await self._check_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Error while checking reminders")
+            await asyncio.sleep(CHECK_INTERVAL)
 
-    async def check_reminders(self):
-        """Check all users for reminders that are due."""
-        now = datetime.utcnow()
-        all_users = await self.config.all_users()
-
-        for user_id, data in all_users.items():
-            user_reminders = data.get("reminders", [])
-            if not user_reminders:
+    async def _check_due(self):
+        now = utcnow()
+        for user_id, data in (await self.config.all_users()).items():
+            due = [r for r in data.get("reminders", []) if parse_iso(r["time"]) <= now]
+            if not due:
                 continue
+            tz = get_tz(data.get("timezone")) or get_tz("UTC")
+            for reminder in due:
+                try:
+                    await self._fire(user_id, reminder)
+                except Exception:
+                    log.exception("Failed to deliver reminder %s for user %s", reminder.get("id"), user_id)
 
-            updated = False
+            due_ids = {r["id"] for r in due}
+            # Re-read under the config lock so edits made while we were sending aren't lost.
+            async with self.config.user_from_id(user_id).reminders() as reminders:
+                keep = []
+                for r in reminders:
+                    if r["id"] not in due_ids:
+                        keep.append(r)
+                    elif r.get("recurring"):
+                        r["time"] = advance_past(parse_iso(r["time"]), r["recurring"], tz, now).isoformat()
+                        keep.append(r)
+                reminders[:] = keep
 
-            for reminder in user_reminders:
-                remind_time = datetime.fromisoformat(reminder["time"])
-
-                if remind_time <= now:
-                    await self._fire_reminder(user_id, reminder)
-
-                    if reminder.get("recurring"):
-                        next_time = self._get_next_occurrence(remind_time, reminder["recurring"])
-                        reminder["time"] = next_time.isoformat()
-                        updated = True
-                    else:
-                        reminder["_remove"] = True
-                        updated = True
-
-            if updated:
-                new_reminders = [r for r in user_reminders if not r.get("_remove")]
-                user = self.bot.get_user(user_id)
-                if user:
-                    await self.config.user(user).reminders.set(new_reminders)
-
-    async def _fire_reminder(self, user_id: int, reminder: dict):
-        """Send the reminder to the user."""
+    async def _fire(self, user_id: int, reminder: dict):
         user = self.bot.get_user(user_id)
-        if not user:
-            return
+        if user is None:
+            try:
+                user = await self.bot.fetch_user(user_id)
+            except discord.HTTPException:
+                return
 
         content = reminder["content"]
-        guild_id = reminder.get("guild_id")
+        embed = discord.Embed(title="⏰ Reminder", description=content[:4096], color=discord.Color.blurple())
+        try:
+            embed.timestamp = parse_iso(reminder["created_at"])
+            embed.set_footer(text="Set")
+        except (KeyError, ValueError):
+            pass
+        if reminder.get("recurring"):
+            embed.add_field(name="Repeats", value=reminder["recurring"].capitalize())
+        if reminder.get("jump_url"):
+            embed.add_field(name="Context", value=f"[Jump to message]({reminder['jump_url']})")
+
+        view = SnoozeView(self, user_id, reminder)
+        mentions = discord.AllowedMentions(everyone=False, roles=False, users=[user])
+
         channel_id = reminder.get("channel_id")
-
-        embed = discord.Embed(
-            title="⏰ Reminder",
-            description=content[:4096],
-            color=discord.Color.blurple(),
-            timestamp=discord.utils.utcnow()
-        )
-        embed.set_footer(text=f"Reminder set {discord.utils.format_dt(datetime.fromisoformat(reminder['created_at']), 'R')}")
-
-        # Try DM first if no specific channel
-        if channel_id is None:
-            try:
-                await user.send(embed=embed)
-                return
-            except discord.Forbidden:
-                pass  # DMs closed, try fallback channel
-            except discord.HTTPException:
-                pass
-
-        # Try the specified channel
         if channel_id:
             channel = self.bot.get_channel(channel_id)
-            if channel and isinstance(channel, discord.TextChannel):
+            if isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)):
                 perms = channel.permissions_for(channel.guild.me)
                 if perms.send_messages and perms.embed_links:
                     try:
-                        await channel.send(user.mention, embed=embed)
+                        view.message = await channel.send(
+                            user.mention, embed=embed, view=view, allowed_mentions=mentions
+                        )
                         return
                     except discord.HTTPException:
                         pass
 
-        # Ultimate fallback: try DM again with plain text
         try:
-            await user.send(f"**⏰ Reminder**\n{content}")
-        except Exception:
-            pass  # Nothing we can do
+            view.message = await user.send(embed=embed, view=view)
+        except discord.HTTPException:
+            log.info("Could not deliver reminder %s to user %s", reminder.get("id"), user_id)
 
-    def _get_next_occurrence(self, dt: datetime, recurring: str) -> datetime:
-        """Calculate the next occurrence of a recurring reminder."""
-        if recurring == "daily":
-            return dt + timedelta(days=1)
-        elif recurring == "weekly":
-            return dt + timedelta(weeks=1)
-        elif recurring == "monthly":
-            month = dt.month
-            year = dt.year
-            if month == 12:
-                month = 1
-                year += 1
-            else:
-                month += 1
-            max_day = calendar.monthrange(year, month)[1]
-            day = min(dt.day, max_day)
-            return dt.replace(year=year, month=month, day=day)
-        return dt
+    # ── Data helpers ─────────────────────────────────────────────────────────
 
-    def _generate_id(self, reminders: list) -> int:
-        """Generate a unique ID for a new reminder."""
-        if not reminders:
-            return 1
-        return max(r.get("id", 0) for r in reminders) + 1
+    async def add_reminder(
+        self,
+        user_id: int,
+        content: str,
+        when,
+        *,
+        recurring: Optional[str] = None,
+        channel_id: Optional[int] = None,
+        guild_id: Optional[int] = None,
+        jump_url: Optional[str] = None,
+    ) -> Optional[int]:
+        async with self.config.user_from_id(user_id).reminders() as reminders:
+            if len(reminders) >= MAX_REMINDERS:
+                return None
+            rid = max((r.get("id", 0) for r in reminders), default=0) + 1
+            reminders.append(
+                {
+                    "id": rid,
+                    "content": content,
+                    "time": when.isoformat(),
+                    "recurring": recurring,
+                    "guild_id": guild_id,
+                    "channel_id": channel_id,
+                    "jump_url": jump_url,
+                    "created_at": utcnow().isoformat(),
+                }
+            )
+        return rid
 
-    def _parse_time(self, time_str: str) -> Optional[datetime]:
-        """Parse various time formats into a UTC datetime."""
-        now = datetime.utcnow()
-        time_str = time_str.strip().lower()
+    async def _user_tz(self, user: discord.abc.User):
+        return get_tz(await self.config.user(user).timezone()) or get_tz("UTC")
 
-        # Relative: 2h, 30m, 1d, 1w
-        rel_match = re.match(r"^(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*d)?\s*(?:(\d+)\s*w)?$", time_str)
-        if rel_match:
-            h, m, d, w = rel_match.groups()
-            if any((h, m, d, w)):
-                delta = timedelta(
-                    hours=int(h) if h else 0,
-                    minutes=int(m) if m else 0,
-                    days=int(d) if d else 0,
-                    weeks=int(w) if w else 0
-                )
-                if delta.total_seconds() > 0:
-                    return now + delta
+    # ── Commands ─────────────────────────────────────────────────────────────
 
-        # Single token relative: just "30" → assume minutes
-        if re.match(r"^\d+$", time_str):
-            return now + timedelta(minutes=int(time_str))
-
-        # Relative with keyword: "2 hours", "30 minutes", "1 day", "1 week"
-        kw_match = re.match(r"^(\d+)\s*(hour|hours|hr|hrs|minute|minutes|min|mins|day|days|week|weeks)$", time_str)
-        if kw_match:
-            num, unit = int(kw_match.group(1)), kw_match.group(2)
-            if unit.startswith("h"):
-                return now + timedelta(hours=num)
-            elif unit.startswith("m"):
-                return now + timedelta(minutes=num)
-            elif unit.startswith("d"):
-                return now + timedelta(days=num)
-            elif unit.startswith("w"):
-                return now + timedelta(weeks=num)
-
-        # HH:MM or H:MM
-        hm_match = re.match(r"^(\d{1,2}):(\d{2})\s*(am|pm)?$", time_str)
-        if hm_match:
-            hour, minute, ampm = int(hm_match.group(1)), int(hm_match.group(2)), hm_match.group(3)
-            if ampm:
-                if ampm.lower() == "pm" and hour != 12:
-                    hour += 12
-                elif ampm.lower() == "am" and hour == 12:
-                    hour = 0
-            if 0 <= hour < 24 and 0 <= minute < 60:
-                scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if scheduled <= now:
-                    scheduled += timedelta(days=1)
-                return scheduled
-
-        # YYYY-MM-DD HH:MM
-        if re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}$", time_str):
-            try:
-                return datetime.strptime(time_str, "%Y-%m-%d %H:%M")
-            except ValueError:
-                pass
-
-        # MM/DD HH:MM
-        if re.match(r"^\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2}$", time_str):
-            try:
-                dt = datetime.strptime(time_str, "%m/%d %H:%M")
-                scheduled = dt.replace(year=now.year)
-                if scheduled <= now:
-                    scheduled = scheduled.replace(year=now.year + 1)
-                return scheduled
-            except ValueError:
-                pass
-
-        return None
-
-    def _parse_input(self, args: str) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
-        """
-        Parse reminder input.
-        Returns: (recurring, time_str, content, error)
-        """
-        args = args.strip()
-        if not args:
-            return None, None, None, "You must provide a time and message."
-
-        tokens = args.split()
-
-        # Check for recurring keyword at the start
-        recurring = None
-        if tokens[0].lower() in ("daily", "weekly", "monthly"):
-            recurring = tokens[0].lower()
-            tokens = tokens[1:]
-
-        if not tokens:
-            return None, None, None, "You must provide a time and message."
-
-        # Try single-token time
-        time_str = tokens[0]
-        parsed = self._parse_time(time_str)
-
-        if parsed:
-            content = " ".join(tokens[1:])
-            if not content:
-                return None, None, None, "You must provide a reminder message."
-            return recurring, time_str, content, None
-
-        # Try two-token time (date + time)
-        if len(tokens) >= 2:
-            time_str = f"{tokens[0]} {tokens[1]}"
-            parsed = self._parse_time(time_str)
-            if parsed:
-                content = " ".join(tokens[2:])
-                if not content:
-                    return None, None, None, "You must provide a reminder message."
-                return recurring, time_str, content, None
-
-        return None, None, None, f"Invalid time format: `{tokens[0]}`. Try `2h`, `30m`, `14:00`, or `2026-12-25 09:00`."
-
-    @commands.command(name="remind")
-    async def remind(self, ctx: commands.Context, *, args: str):
+    @commands.hybrid_command(name="remind", aliases=["remindme"])
+    @app_commands.describe(when_and_what="e.g. `2h check the oven`, `daily 9am drink water`, `--dm friday 5pm pay rent`")
+    async def remind(self, ctx: commands.Context, *, when_and_what: str):
         """Set a personal reminder.
 
-        **Usage:**
+        **Examples:**
         `[p]remind 2h Check the oven`
-        `[p]remind 30m Take a break`
-        `[p]remind 14:00 Meeting time`
-        `[p]remind 2026-12-25 09:00 Open presents!`
+        `[p]remind tomorrow 9am Call the dentist`
+        `[p]remind friday 17:00 Weekly report`
         `[p]remind daily 09:00 Drink water`
-        `[p]remind weekly 14:00 Weekly report`
+        `[p]remind --dm 30m Something private`
 
-        **Time formats:**
-        - `2h`, `30m`, `1d`, `1w` — relative time
-        - `2 hours`, `30 minutes` — natural relative
-        - `14:00`, `2:00pm` — absolute time today/tomorrow
-        - `2026-12-25 14:00` — specific date & time
-        - `12/25 14:00` — month/day format
-
-        Add `daily`, `weekly`, or `monthly` at the start for recurring reminders.
+        Start with `daily`, `weekdays`, `weekly` or `monthly` to repeat.
+        Add `--dm` to be reminded by DM instead of in this channel.
+        Times of day use your timezone — set it with `[p]remindtz`.
         """
-        recurring, time_str, content, error = self._parse_input(args)
+        tokens = when_and_what.split()
+        dm = False
+        recurring = None
+        skipped = 0
+        while skipped < len(tokens):
+            head = tokens[skipped].lower()
+            if head == "--dm":
+                dm = True
+            elif head in RECURRENCES and recurring is None:
+                recurring = head
+            else:
+                break
+            skipped += 1
+        tokens = tokens[skipped:]
 
-        if error:
-            return await ctx.send(f"❌ {error}")
+        tz = await self._user_tz(ctx.author)
+        when, used = parse_when(tokens, tz, bare_minutes=True)
+        if when is None:
+            return await ctx.send(f"❌ I couldn't understand that time. Try:\n{FORMAT_HELP}")
+        content = drop_tokens(when_and_what, skipped + used)
+        if not content:
+            return await ctx.send("❌ What should I remind you about? Add a message after the time.")
+        if len(content) > 1500:
+            return await ctx.send("❌ Reminder messages are limited to 1500 characters.")
 
-        scheduled_time = self._parse_time(time_str)
-        if not scheduled_time:
-            return await ctx.send(f"❌ Could not parse time: `{time_str}`.")
-
-        if scheduled_time < datetime.utcnow():
-            return await ctx.send("❌ That time is in the past!")
-
-        async with self.config.user(ctx.author).reminders() as reminders:
-            if len(reminders) >= 20:
-                return await ctx.send("❌ You can only have 20 reminders at a time. Cancel one first with `[p]remindcancel <id>`.")
-
-            reminder_id = self._generate_id(reminders)
-            reminders.append({
-                "id": reminder_id,
-                "content": content,
-                "time": scheduled_time.isoformat(),
-                "recurring": recurring,
-                "guild_id": ctx.guild.id if ctx.guild else None,
-                "channel_id": ctx.channel.id if ctx.guild else None,
-                "created_at": datetime.utcnow().isoformat()
-            })
-
-        embed = discord.Embed(
-            title="⏰ Reminder Set",
-            color=await ctx.embed_color(),
-            timestamp=scheduled_time
+        in_guild = ctx.guild is not None and not dm
+        jump_url = ctx.message.jump_url if ctx.interaction is None else None
+        rid = await self.add_reminder(
+            ctx.author.id,
+            content,
+            when,
+            recurring=recurring,
+            channel_id=ctx.channel.id if in_guild else None,
+            guild_id=ctx.guild.id if in_guild else None,
+            jump_url=jump_url,
         )
-        embed.add_field(name="ID", value=reminder_id, inline=True)
-        embed.add_field(name="When", value=f"{discord.utils.format_dt(scheduled_time, 'F')}\n{discord.utils.format_dt(scheduled_time, 'R')}", inline=False)
-        if recurring:
-            embed.add_field(name="Recurring", value=recurring.capitalize(), inline=True)
+        if rid is None:
+            return await ctx.send(
+                f"❌ You can only have {MAX_REMINDERS} reminders. Cancel one with `{ctx.clean_prefix}remindcancel <id>`."
+            )
+
+        embed = discord.Embed(title="⏰ Reminder set", color=await ctx.embed_color())
+        embed.add_field(name="When", value=f"{discord.utils.format_dt(when, 'F')} ({discord.utils.format_dt(when, 'R')})", inline=False)
         embed.add_field(name="Message", value=content[:1024], inline=False)
+        embed.add_field(name="ID", value=str(rid))
+        if recurring:
+            embed.add_field(name="Repeats", value=recurring.capitalize())
+        embed.add_field(name="Where", value="Here" if in_guild else "DM")
+        if tz_name(tz) == "UTC" and any(":" in t or t.lower().endswith(("am", "pm")) for t in tokens[:used]):
+            embed.set_footer(text=f"Times are in UTC. Set your timezone with {ctx.clean_prefix}remindtz")
+        await ctx.send(embed=embed, ephemeral=True)
 
-        if ctx.guild:
-            embed.set_footer(text="I'll remind you here. Use `[p]reminders` to manage your reminders.")
-        else:
-            embed.set_footer(text="I'll remind you in DMs. Use `[p]reminders` to manage your reminders.")
-
-        await ctx.send(embed=embed)
-
-    @commands.command(name="reminders", aliases=["myreminders", "remindlist"])
-    async def reminders(self, ctx: commands.Context):
-        """List all your active reminders."""
+    @commands.hybrid_command(name="reminders", aliases=["myreminders", "remindlist"])
+    async def reminders_list(self, ctx: commands.Context):
+        """List your active reminders."""
         reminders = await self.config.user(ctx.author).reminders()
-
         if not reminders:
-            return await ctx.send("📭 You have no active reminders.")
+            return await ctx.send("📭 You have no active reminders.", ephemeral=True)
 
         lines = []
-        for r in reminders:
-            time = datetime.fromisoformat(r["time"])
-            extra = []
+        for r in sorted(reminders, key=lambda r: parse_iso(r["time"])):
+            t = parse_iso(r["time"])
+            tags = []
             if r.get("recurring"):
-                extra.append(f"🔁 {r['recurring'].capitalize()}")
+                tags.append(f"🔁 {r['recurring']}")
             if r.get("channel_id"):
                 ch = self.bot.get_channel(r["channel_id"])
-                extra.append(f"📍 {ch.mention if ch else 'Unknown'}")
+                tags.append(f"📍 {ch.mention}" if ch else "📍 unknown channel")
             else:
-                extra.append("📬 DM")
-
+                tags.append("📬 DM")
+            preview = r["content"] if len(r["content"]) <= 80 else r["content"][:77] + "…"
             lines.append(
-                f"**ID:** `{r['id']}` | {' | '.join(extra)}\n"
-                f"**When:** {discord.utils.format_dt(time, 'F')} ({discord.utils.format_dt(time, 'R')})\n"
-                f"**Message:** {r['content'][:100]}{'...' if len(r['content']) > 100 else ''}"
+                f"`{r['id']}` · {discord.utils.format_dt(t, 'f')} ({discord.utils.format_dt(t, 'R')}) · {' · '.join(tags)}\n{preview}"
             )
 
-        output = "\n\n".join(lines)
-
-        for page in pagify(output, delims=["\n\n"], page_length=1900):
-            embed = discord.Embed(
-                title="⏰ Your Reminders",
-                description=page,
-                color=await ctx.embed_color()
-            )
-            await ctx.send(embed=embed)
-
-    @commands.command(name="remindcancel", aliases=["cancelreminder", "reminddel"])
-    async def remindcancel(self, ctx: commands.Context, reminder_id: int):
-        """Cancel a reminder by its ID.
-
-        **Usage:**
-        `[p]remindcancel 3`
-        """
-        async with self.config.user(ctx.author).reminders() as reminders:
-            reminder = next((r for r in reminders if r["id"] == reminder_id), None)
-            if not reminder:
-                return await ctx.send(f"❌ No reminder found with ID `{reminder_id}`.")
-
-            reminders.remove(reminder)
-
-        await ctx.send(f"✅ Reminder `{reminder_id}` has been cancelled.")
-
-    @commands.command(name="remindinfo")
-    async def remindinfo(self, ctx: commands.Context, reminder_id: int):
-        """Show details of a specific reminder."""
-        reminders = await self.config.user(ctx.author).reminders()
-        reminder = next((r for r in reminders if r["id"] == reminder_id), None)
-
-        if not reminder:
-            return await ctx.send(f"❌ No reminder found with ID `{reminder_id}`.")
-
-        time = datetime.fromisoformat(reminder["time"])
-        created = datetime.fromisoformat(reminder["created_at"])
-
-        embed = discord.Embed(
-            title=f"⏰ Reminder #{reminder_id}",
-            color=await ctx.embed_color(),
-            timestamp=time
-        )
-        embed.add_field(name="Message", value=reminder["content"][:1024], inline=False)
-        embed.add_field(name="When", value=f"{discord.utils.format_dt(time, 'F')}\n{discord.utils.format_dt(time, 'R')}", inline=False)
-        if reminder.get("recurring"):
-            embed.add_field(name="Recurring", value=reminder["recurring"].capitalize(), inline=True)
-        if reminder.get("channel_id"):
-            ch = self.bot.get_channel(reminder["channel_id"])
-            embed.add_field(name="Location", value=ch.mention if ch else "Unknown channel", inline=True)
+        color = await ctx.embed_color()
+        pages = list(pagify("\n\n".join(lines), delims=["\n\n"], page_length=1800))
+        embeds = []
+        for i, page in enumerate(pages, 1):
+            e = discord.Embed(title="⏰ Your reminders", description=page, color=color)
+            e.set_footer(text=f"Page {i}/{len(pages)} · {len(reminders)}/{MAX_REMINDERS} used")
+            embeds.append(e)
+        if len(embeds) == 1:
+            await ctx.send(embed=embeds[0], ephemeral=True)
         else:
-            embed.add_field(name="Location", value="DM", inline=True)
-        embed.set_footer(text=f"Created {discord.utils.format_dt(created, 'R')}")
+            await menu(ctx, embeds)
 
-        await ctx.send(embed=embed)
+    @commands.hybrid_command(name="remindcancel", aliases=["cancelreminder", "reminddel"])
+    @app_commands.describe(reminder_id="The reminder ID (see /reminders)")
+    async def remindcancel(self, ctx: commands.Context, reminder_id: int):
+        """Cancel a reminder by its ID."""
+        async with self.config.user(ctx.author).reminders() as reminders:
+            match = next((r for r in reminders if r["id"] == reminder_id), None)
+            if match:
+                reminders.remove(match)
+        if not match:
+            return await ctx.send(f"❌ No reminder with ID `{reminder_id}`.", ephemeral=True)
+        await ctx.send(f"✅ Cancelled reminder `{reminder_id}`.", ephemeral=True)
+
+    @commands.hybrid_command(name="remindclear")
+    async def remindclear(self, ctx: commands.Context):
+        """Cancel all of your reminders."""
+        count = len(await self.config.user(ctx.author).reminders())
+        await self.config.user(ctx.author).reminders.set([])
+        await ctx.send(f"✅ Cancelled {count} reminder(s).", ephemeral=True)
+
+    @commands.hybrid_command(name="remindinfo")
+    @app_commands.describe(reminder_id="The reminder ID (see /reminders)")
+    async def remindinfo(self, ctx: commands.Context, reminder_id: int):
+        """Show details of one reminder."""
+        reminders = await self.config.user(ctx.author).reminders()
+        r = next((r for r in reminders if r["id"] == reminder_id), None)
+        if not r:
+            return await ctx.send(f"❌ No reminder with ID `{reminder_id}`.", ephemeral=True)
+        t = parse_iso(r["time"])
+        embed = discord.Embed(title=f"⏰ Reminder #{reminder_id}", description=r["content"][:4096], color=await ctx.embed_color())
+        embed.add_field(name="When", value=f"{discord.utils.format_dt(t, 'F')}\n{discord.utils.format_dt(t, 'R')}", inline=False)
+        if r.get("recurring"):
+            embed.add_field(name="Repeats", value=r["recurring"].capitalize())
+        ch = self.bot.get_channel(r["channel_id"]) if r.get("channel_id") else None
+        embed.add_field(name="Where", value=ch.mention if ch else ("DM" if not r.get("channel_id") else "Unknown channel"))
+        if r.get("created_at"):
+            embed.add_field(name="Created", value=discord.utils.format_dt(parse_iso(r["created_at"]), "R"))
+        await ctx.send(embed=embed, ephemeral=True)
+
+    @commands.hybrid_command(name="remindtz")
+    @app_commands.describe(timezone="IANA timezone, e.g. Europe/London or America/New_York")
+    async def remindtz(self, ctx: commands.Context, timezone: Optional[str] = None):
+        """Show or set your timezone for reminder times.
+
+        Use an IANA name like `Europe/London` or `America/New_York`.
+        Full list: <https://en.wikipedia.org/wiki/List_of_tz_database_time_zones>
+        """
+        if timezone is None:
+            current = await self.config.user(ctx.author).timezone()
+            now_local = utcnow().astimezone(get_tz(current) or get_tz("UTC"))
+            return await ctx.send(
+                f"🕒 Your timezone is **{current}** (it's {now_local:%H:%M} there).", ephemeral=True
+            )
+        tz = get_tz(timezone)
+        if tz is None:
+            return await ctx.send(
+                "❌ Unknown timezone. Use a name like `Europe/London` — "
+                "<https://en.wikipedia.org/wiki/List_of_tz_database_time_zones>",
+                ephemeral=True,
+            )
+        await self.config.user(ctx.author).timezone.set(tz_name(tz))
+        await ctx.send(
+            f"✅ Timezone set to **{tz_name(tz)}** (it's {utcnow().astimezone(tz):%H:%M} there).", ephemeral=True
+        )
+
+    @remindtz.autocomplete("timezone")
+    async def _tz_autocomplete(self, interaction: discord.Interaction, current: str):
+        return _tz_choices(current)
+
+
+def _tz_choices(current: str):
+    try:
+        from zoneinfo import available_timezones
+
+        zones = sorted(available_timezones())
+    except Exception:
+        zones = ["UTC", "Europe/London", "America/New_York", "America/Los_Angeles"]
+    current = current.lower()
+    return [app_commands.Choice(name=z, value=z) for z in zones if current in z.lower()][:25]

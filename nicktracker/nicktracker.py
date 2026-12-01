@@ -1,265 +1,238 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import List, Optional
+
 import discord
 from discord import app_commands
-from datetime import datetime
-from typing import Optional
-
-from redbot.core import commands, Config
+from redbot.core import Config, commands
 from redbot.core.bot import Red
-from redbot.core.utils.chat_formatting import pagify
+from redbot.core.utils.chat_formatting import escape, pagify
+from redbot.core.utils.menus import menu
+
+MAX_HISTORY = 50
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_iso(value: str) -> datetime:
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _fmt(nick: Optional[str]) -> str:
+    return f"**{escape(nick, formatting=True)}**" if nick else "*(none)*"
 
 
 class NicknameTracker(commands.Cog):
-    """Track nickname changes in your server."""
+    """Keep a history of nickname changes in your server."""
 
-    # ── Slash command group ──
     nicktrack_group = app_commands.Group(
         name="nicktrack",
-        description="Track and view nickname changes",
+        description="Nickname history",
         guild_only=True,
     )
 
     def __init__(self, bot: Red):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=5647382910, force_registration=True)
+        self.config.register_guild(tracking_enabled=True, nicknames={})
 
-        default_guild = {
-            "tracking_enabled": True,
-            "nicknames": {}
-        }
+    async def red_delete_data_for_user(self, *, requester, user_id: int):
+        key = str(user_id)
+        for guild_id, data in (await self.config.all_guilds()).items():
+            if key in data.get("nicknames", {}):
+                async with self.config.guild_from_id(guild_id).nicknames() as nicks:
+                    nicks.pop(key, None)
 
-        self.config.register_guild(**default_guild)
+    # ── Listeners ────────────────────────────────────────────────────────────
 
-    # ── Event Listeners ──
+    async def _tracking(self, guild: discord.Guild) -> bool:
+        if await self.bot.cog_disabled_in_guild(self, guild):
+            return False
+        return await self.config.guild(guild).tracking_enabled()
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
-        """Log nickname changes."""
-        if before.guild is None or after.guild is None:
-            return
-        if before.nick == after.nick:
-            return
-
-        guild = after.guild
-        tracking = await self.config.guild(guild).tracking_enabled()
-        if not tracking:
-            return
-
-        await self._log_nickname_change(guild, after.id, before.nick, after.nick)
+        if before.nick != after.nick and await self._tracking(after.guild):
+            await self._log(after.guild, after.id, before.nick, after.nick)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        """Log a member's initial nickname when they join."""
-        guild = member.guild
-        tracking = await self.config.guild(guild).tracking_enabled()
-        if not tracking:
+        if not await self._tracking(member.guild):
             return
-
-        nicknames = await self.config.guild(guild).nicknames()
-        user_history = nicknames.get(str(member.id))
-
-        if not user_history:
-            await self._log_nickname_change(guild, member.id, None, member.nick, note="joined")
+        history = (await self.config.guild(member.guild).nicknames()).get(str(member.id))
+        if not history:
+            if member.nick:
+                await self._log(member.guild, member.id, None, member.nick, note="joined")
         else:
-            last_known = user_history[-1].get("new")
-            if last_known != member.nick:
-                await self._log_nickname_change(guild, member.id, last_known, member.nick, note="rejoined")
+            await self._log(member.guild, member.id, history[-1].get("new"), member.nick, note="rejoined")
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
-        """Log when a member leaves."""
-        guild = member.guild
-        tracking = await self.config.guild(guild).tracking_enabled()
-        if not tracking:
+        if not await self._tracking(member.guild):
             return
+        history = (await self.config.guild(member.guild).nicknames()).get(str(member.id))
+        # Only note departures for people we already have history for.
+        if history:
+            await self._log(member.guild, member.id, member.nick, member.nick, note="left")
 
-        await self._log_nickname_change(guild, member.id, member.nick, None, note="left")
-
-    async def _log_nickname_change(
-        self,
-        guild: discord.Guild,
-        user_id: int,
-        old_nick: str | None,
-        new_nick: str | None,
-        note: str | None = None
-    ):
-        """Persist a nickname change to config."""
-        MAX_HISTORY = 50
-
-        async with self.config.guild(guild).nicknames() as nicknames:
-            key = str(user_id)
-            history = nicknames.get(key, [])
-
-            entry = {
-                "old": old_nick,
-                "new": new_nick,
-                "changed_at": datetime.utcnow().isoformat()
-            }
-            if note:
-                entry["note"] = note
-
+    async def _log(self, guild: discord.Guild, user_id: int, old, new, note: Optional[str] = None):
+        entry = {"old": old, "new": new, "changed_at": _now().isoformat()}
+        if note:
+            entry["note"] = note
+        async with self.config.guild(guild).nicknames() as nicks:
+            history = nicks.get(str(user_id), [])
             history.append(entry)
+            nicks[str(user_id)] = history[-MAX_HISTORY:]
 
-            if len(history) > MAX_HISTORY:
-                history = history[-MAX_HISTORY:]
+    # ── Shared builders ──────────────────────────────────────────────────────
 
-            nicknames[key] = history
-
-    def _format_nick(self, nick: str | None) -> str:
-        """Format a nickname for display, handling None."""
-        return nick if nick is not None else "*(no nickname)*"
-
-    async def _build_history_embeds(self, guild: discord.Guild, user: discord.Member, color: int) -> list:
-        """Build nickname history embeds for a user."""
-        nicknames = await self.config.guild(guild).nicknames()
-        history = nicknames.get(str(user.id), [])
-
+    async def _history_embeds(self, guild: discord.Guild, user: discord.abc.User, color) -> List[discord.Embed]:
+        history = (await self.config.guild(guild).nicknames()).get(str(user.id), [])
         if not history:
             return []
-
         lines = []
-        for entry in history:
-            old = self._format_nick(entry.get("old"))
-            new = self._format_nick(entry.get("new"))
-            changed = datetime.fromisoformat(entry["changed_at"])
-            note = entry.get("note")
-
-            if note:
-                lines.append(
-                    f"**{old}** → **{new}** — {discord.utils.format_dt(changed, 'R')}"
-                    f" (`{note}`)"
-                )
+        for e in reversed(history):
+            when = discord.utils.format_dt(_parse_iso(e["changed_at"]), "R")
+            note = e.get("note")
+            if note == "left":
+                lines.append(f"🚪 Left the server — {when}")
+            elif note == "joined":
+                lines.append(f"📥 Joined as {_fmt(e.get('new'))} — {when}")
+            elif note == "rejoined":
+                lines.append(f"🔁 Rejoined as {_fmt(e.get('new'))} — {when}")
             else:
-                lines.append(
-                    f"**{old}** → **{new}** — {discord.utils.format_dt(changed, 'R')}"
-                )
-
-        output = "\n".join(reversed(lines))
+                lines.append(f"{_fmt(e.get('old'))} → {_fmt(e.get('new'))} — {when}")
+        pages = list(pagify("\n".join(lines), page_length=1800))
         embeds = []
-        for page in pagify(output, delims=["\n"], page_length=1900):
-            embed = discord.Embed(
-                title=f"📝 Nickname History: {user.display_name}",
-                description=page,
-                color=color
-            )
+        for i, page in enumerate(pages, 1):
+            embed = discord.Embed(title=f"📝 Nickname history: {user.display_name}", description=page, color=color)
             embed.set_thumbnail(url=user.display_avatar.url)
+            embed.set_footer(text=f"Page {i}/{len(pages)} · {len(history)} entr{'y' if len(history) == 1 else 'ies'} · ID {user.id}")
             embeds.append(embed)
         return embeds
 
-    # ── Prefix commands ──
+    async def _search_embeds(self, guild: discord.Guild, query: str, color) -> List[discord.Embed]:
+        q = query.lower()
+        nicks = await self.config.guild(guild).nicknames()
+        lines = []
+        for uid, history in nicks.items():
+            names = {n for e in history for n in (e.get("old"), e.get("new")) if n and q in n.lower()}
+            if names:
+                member = guild.get_member(int(uid))
+                who = member.mention if member else f"`{uid}` (not in server)"
+                lines.append(f"{who}: " + ", ".join(_fmt(n) for n in sorted(names)))
+        if not lines:
+            return []
+        pages = list(pagify("\n".join(lines), page_length=1800))
+        return [
+            discord.Embed(title=f"🔎 Who has used “{query}”", description=p, color=color).set_footer(
+                text=f"Page {i}/{len(pages)} · {len(lines)} user(s)"
+            )
+            for i, p in enumerate(pages, 1)
+        ]
+
+    # ── Prefix commands ──────────────────────────────────────────────────────
 
     @commands.guild_only()
     @commands.group(name="nicktrack", aliases=["nt", "nickhistory"], invoke_without_command=True)
-    async def nicktrack(self, ctx: commands.Context, user: discord.Member | None = None):
-        """View nickname change history for a user.
+    async def nicktrack(self, ctx: commands.Context, *, user: Optional[discord.User] = None):
+        """Show nickname history for a user (or yourself).
 
-        **Usage:**
-        `[p]nicktrack @User` — Show history for a user
-        `[p]nicktrack` — Show your own history
-        `[p]nicktrack enable` — Enable tracking
-        `[p]nicktrack disable` — Disable tracking
+        Works for people who've left the server too — use their ID.
         """
-        if user is None:
-            user = ctx.author
-
-        embeds = await self._build_history_embeds(ctx.guild, user, await ctx.embed_color())
+        user = user or ctx.author
+        embeds = await self._history_embeds(ctx.guild, user, await ctx.embed_color())
         if not embeds:
-            return await ctx.send(f"📭 No nickname history found for {user.mention}.")
-        for embed in embeds:
-            await ctx.send(embed=embed)
+            return await ctx.send(f"📭 No nickname history for {user.mention}.", allowed_mentions=discord.AllowedMentions.none())
+        if len(embeds) == 1:
+            await ctx.send(embed=embeds[0])
+        else:
+            await menu(ctx, embeds)
 
-    @commands.guild_only()
+    @commands.mod_or_permissions(manage_nicknames=True)
+    @nicktrack.command(name="search", aliases=["find"])
+    async def nicktrack_search(self, ctx: commands.Context, *, nickname: str):
+        """Find everyone who has used a nickname containing this text."""
+        embeds = await self._search_embeds(ctx.guild, nickname, await ctx.embed_color())
+        if not embeds:
+            return await ctx.send(f"🔎 Nobody has used a nickname matching `{nickname}`.")
+        if len(embeds) == 1:
+            await ctx.send(embed=embeds[0])
+        else:
+            await menu(ctx, embeds)
+
     @commands.admin_or_permissions(manage_guild=True)
     @nicktrack.command(name="enable")
     async def nicktrack_enable(self, ctx: commands.Context):
-        """Enable nickname tracking in this server."""
+        """Turn nickname tracking on."""
         await self.config.guild(ctx.guild).tracking_enabled.set(True)
-        await ctx.send("✅ Nickname tracking has been **enabled**.")
+        await ctx.send("✅ Nickname tracking is **on**.")
 
-    @commands.guild_only()
     @commands.admin_or_permissions(manage_guild=True)
     @nicktrack.command(name="disable")
     async def nicktrack_disable(self, ctx: commands.Context):
-        """Disable nickname tracking in this server."""
+        """Turn nickname tracking off (existing history is kept)."""
         await self.config.guild(ctx.guild).tracking_enabled.set(False)
-        await ctx.send("✅ Nickname tracking has been **disabled**.")
+        await ctx.send("✅ Nickname tracking is **off**.")
 
-    @commands.guild_only()
     @commands.admin_or_permissions(manage_guild=True)
     @nicktrack.command(name="clear")
-    async def nicktrack_clear(self, ctx: commands.Context, user: discord.Member):
-        """Clear nickname history for a specific user. (Admin only)"""
-        async with self.config.guild(ctx.guild).nicknames() as nicknames:
-            if str(user.id) in nicknames:
-                del nicknames[str(user.id)]
-        await ctx.send(f"✅ Cleared nickname history for {user.mention}.")
+    async def nicktrack_clear(self, ctx: commands.Context, user: discord.User):
+        """Clear one user's history."""
+        async with self.config.guild(ctx.guild).nicknames() as nicks:
+            nicks.pop(str(user.id), None)
+        await ctx.send(f"✅ Cleared nickname history for {user.mention}.", allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.guild_only()
     @commands.admin_or_permissions(manage_guild=True)
     @nicktrack.command(name="wipe")
-    async def nicktrack_wipe(self, ctx: commands.Context):
-        """Wipe ALL nickname history in this server. (Admin only — irreversible!)"""
+    async def nicktrack_wipe(self, ctx: commands.Context, confirm: bool = False):
+        """Wipe ALL nickname history in this server. Run with `yes` to confirm."""
+        if not confirm:
+            return await ctx.send(f"⚠️ This deletes every entry and can't be undone. Run `{ctx.clean_prefix}nicktrack wipe yes` to confirm.")
         await self.config.guild(ctx.guild).nicknames.set({})
         await ctx.send("✅ All nickname history has been wiped.")
 
-    # ── Slash commands (grouped under /nicktrack) ──
+    # ── Slash commands ───────────────────────────────────────────────────────
 
-    @nicktrack_group.command(name="history", description="View nickname change history for a user")
-    @app_commands.describe(user="The user to look up (defaults to yourself)")
-    async def slash_nicktrack_history(self, interaction: discord.Interaction, user: Optional[discord.Member] = None):
-        """Slash command: view nickname history."""
-        if user is None:
-            user = interaction.user
-
-        embeds = await self._build_history_embeds(
-            interaction.guild, user, await self.bot.get_embed_color(interaction.guild)
-        )
+    @nicktrack_group.command(name="history", description="Show nickname history for a user")
+    @app_commands.describe(user="Who to look up (defaults to you)")
+    async def slash_history(self, interaction: discord.Interaction, user: Optional[discord.User] = None):
+        user = user or interaction.user
+        embeds = await self._history_embeds(interaction.guild, user, await self.bot.get_embed_color(interaction.channel))
         if not embeds:
-            return await interaction.response.send_message(
-                f"📭 No nickname history found for {user.mention}.", ephemeral=True
-            )
-        await interaction.response.send_message(embed=embeds[0])
-        for embed in embeds[1:]:
-            await interaction.followup.send(embed=embed)
+            return await interaction.response.send_message(f"📭 No nickname history for {user.mention}.", ephemeral=True)
+        await interaction.response.send_message(embeds=embeds[:10])
 
-    @nicktrack_group.command(name="enable", description="Enable nickname tracking in this server")
-    async def slash_nicktrack_enable(self, interaction: discord.Interaction):
-        """Slash command: enable tracking."""
-        if not interaction.user.guild_permissions.manage_guild:
-            return await interaction.response.send_message(
-                "❌ You need **Manage Server** permission to do that.", ephemeral=True
-            )
-        await self.config.guild(interaction.guild).tracking_enabled.set(True)
-        await interaction.response.send_message("✅ Nickname tracking has been **enabled**.")
+    @nicktrack_group.command(name="search", description="Find who has used a nickname")
+    @app_commands.default_permissions(manage_nicknames=True)
+    async def slash_search(self, interaction: discord.Interaction, nickname: str):
+        embeds = await self._search_embeds(interaction.guild, nickname, await self.bot.get_embed_color(interaction.channel))
+        if not embeds:
+            return await interaction.response.send_message(f"🔎 Nobody has used a nickname matching `{nickname}`.", ephemeral=True)
+        await interaction.response.send_message(embeds=embeds[:10], ephemeral=True)
 
-    @nicktrack_group.command(name="disable", description="Disable nickname tracking in this server")
-    async def slash_nicktrack_disable(self, interaction: discord.Interaction):
-        """Slash command: disable tracking."""
-        if not interaction.user.guild_permissions.manage_guild:
-            return await interaction.response.send_message(
-                "❌ You need **Manage Server** permission to do that.", ephemeral=True
-            )
-        await self.config.guild(interaction.guild).tracking_enabled.set(False)
-        await interaction.response.send_message("✅ Nickname tracking has been **disabled**.")
+    async def _deny_unless_manager(self, interaction: discord.Interaction) -> bool:
+        member = interaction.user
+        if isinstance(member, discord.Member) and (member.guild_permissions.manage_guild or await self.bot.is_admin(member)):
+            return False
+        await interaction.response.send_message("❌ You need **Manage Server** to do that.", ephemeral=True)
+        return True
 
-    @nicktrack_group.command(name="clear", description="Clear nickname history for a user")
-    @app_commands.describe(user="The user whose history to clear")
-    async def slash_nicktrack_clear(self, interaction: discord.Interaction, user: discord.Member):
-        """Slash command: clear one user's history."""
-        if not interaction.user.guild_permissions.manage_guild:
-            return await interaction.response.send_message(
-                "❌ You need **Manage Server** permission to do that.", ephemeral=True
-            )
-        async with self.config.guild(interaction.guild).nicknames() as nicknames:
-            if str(user.id) in nicknames:
-                del nicknames[str(user.id)]
-        await interaction.response.send_message(f"✅ Cleared nickname history for {user.mention}.")
+    @nicktrack_group.command(name="toggle", description="Turn nickname tracking on or off")
+    async def slash_toggle(self, interaction: discord.Interaction, enabled: bool):
+        if await self._deny_unless_manager(interaction):
+            return
+        await self.config.guild(interaction.guild).tracking_enabled.set(enabled)
+        await interaction.response.send_message(f"✅ Nickname tracking is **{'on' if enabled else 'off'}**.")
 
-    @nicktrack_group.command(name="wipe", description="Wipe ALL nickname history in this server")
-    async def slash_nicktrack_wipe(self, interaction: discord.Interaction):
-        """Slash command: wipe all history."""
-        if not interaction.user.guild_permissions.manage_guild:
-            return await interaction.response.send_message(
-                "❌ You need **Manage Server** permission to do that.", ephemeral=True
-            )
-        await self.config.guild(interaction.guild).nicknames.set({})
-        await interaction.response.send_message("✅ All nickname history has been wiped.")
+    @nicktrack_group.command(name="clear", description="Clear one user's nickname history")
+    async def slash_clear(self, interaction: discord.Interaction, user: discord.User):
+        if await self._deny_unless_manager(interaction):
+            return
+        async with self.config.guild(interaction.guild).nicknames() as nicks:
+            nicks.pop(str(user.id), None)
+        await interaction.response.send_message(f"✅ Cleared nickname history for {user.mention}.", ephemeral=True)
