@@ -2,10 +2,10 @@
     "author": [
         "Red Cogs"
     ],
-    "install_msg": "Thanks for installing Reminders! Try `[p]remind tomorrow 9am Call the dentist`, and set your timezone with `[p]remindtz Europe/London`. Use `[p]slash enablecog reminders` and `[p]slash sync` for slash commands.",
+    "install_msg": "Thanks for installing Reminders! Try `[p]remind tomorrow 9am Call the dentist`, or right-click any message → Apps → Remind me. Set your timezone with `[p]remindtz Europe/London`. Run `[p]slash enablecog reminders` and `[p]slash sync` for slash commands and the right-click menu.",
     "name": "Reminders",
     "short": "Personal reminders with flexible time parsing",
-    "description": "Personal reminders with natural time parsing (2h, tomorrow 9am, friday 17:00), per-user timezones, recurring reminders (daily, weekdays, weekly, monthly) and snooze buttons. Works as prefix and slash commands.",
+    "description": "Personal reminders with natural time parsing (2h, tomorrow 9am, friday 17:00), per-user timezones, recurring reminders, snooze buttons, and a right-click \"Remind me\" option on any message. Prefix and slash commands.",
     "tags": [
         "utility",
         "reminders",

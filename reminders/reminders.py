@@ -82,6 +82,112 @@ class SnoozeView(discord.ui.View):
                 pass
 
 
+QUICK_TIMES = (
+    ("20 min", ["20m"]),
+    ("1 hour", ["1h"]),
+    ("3 hours", ["3h"]),
+    ("Tomorrow 9am", ["tomorrow", "9am"]),
+    ("Next week", ["1w"]),
+)
+
+
+def _message_summary(message: discord.Message) -> str:
+    text = message.content.strip()
+    if not text:
+        if message.attachments:
+            text = f"📎 {message.attachments[0].filename}"
+        elif message.embeds:
+            text = message.embeds[0].title or "an embed"
+        else:
+            text = "a message"
+    if len(text) > 300:
+        text = text[:297] + "…"
+    where = f" in #{message.channel.name}" if getattr(message.channel, "name", None) else ""
+    return f"💬 **{message.author.display_name}**{where}: {text}"
+
+
+class CustomTimeModal(discord.ui.Modal, title="Remind me about this message"):
+    when = discord.ui.TextInput(label="When?", placeholder="e.g. 2h, tomorrow 6pm, friday 17:00", max_length=50)
+    note = discord.ui.TextInput(
+        label="Note (optional)", style=discord.TextStyle.paragraph, required=False, max_length=500,
+        placeholder="Anything you want to remember about it",
+    )
+
+    def __init__(self, view: "MessageReminderView"):
+        super().__init__()
+        self.view = view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        tz = await self.view.cog._user_tz(interaction.user)
+        when, used = parse_when(str(self.when.value).split(), tz, bare_minutes=True)
+        if when is None or used != len(str(self.when.value).split()):
+            return await interaction.response.send_message(
+                f"❌ I couldn't understand `{self.when.value}`. Try:\n{FORMAT_HELP}", ephemeral=True
+            )
+        await self.view.finish(interaction, when, note=str(self.note.value or "").strip(), edit=False)
+
+
+class MessageReminderView(discord.ui.View):
+    """Quick-pick buttons shown after right-click → Apps → Remind me."""
+
+    def __init__(self, cog: "Reminders", user: discord.abc.User, message: discord.Message):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.user = user
+        self.message = message
+        for label, tokens in QUICK_TIMES:
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.primary)
+            button.callback = self._quick(tokens)
+            self.add_item(button)
+        custom = discord.ui.Button(label="Custom…", emoji="✏️", style=discord.ButtonStyle.secondary)
+        custom.callback = self._custom
+        self.add_item(custom)
+
+    def _quick(self, tokens):
+        async def callback(interaction: discord.Interaction):
+            tz = await self.cog._user_tz(interaction.user)
+            when, _ = parse_when(tokens, tz)
+            await self.finish(interaction, when, edit=True)
+
+        return callback
+
+    async def _custom(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(CustomTimeModal(self))
+
+    async def finish(self, interaction: discord.Interaction, when, *, note: str = "", edit: bool):
+        content = _message_summary(self.message)
+        if note:
+            content = f"{note}\n\n{content}"
+        rid = await self.cog.add_reminder(
+            self.user.id,
+            content,
+            when,
+            channel_id=None,  # personal: delivered by DM
+            guild_id=self.message.guild.id if self.message.guild else None,
+            jump_url=self.message.jump_url,
+            fallback_channel_id=self.message.channel.id if self.message.guild else None,
+        )
+        if rid is None:
+            text = f"❌ You already have {MAX_REMINDERS} reminders. Cancel one with `/remindcancel`."
+        else:
+            text = (
+                f"⏰ Got it — I'll DM you about [this message]({self.message.jump_url}) "
+                f"{discord.utils.format_dt(when, 'R')} ({discord.utils.format_dt(when, 'f')}). ID `{rid}`."
+            )
+        self.stop()
+        if edit:
+            await interaction.response.edit_message(content=text, view=None)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+            try:
+                await self.origin.edit_original_response(view=None)
+            except (discord.HTTPException, AttributeError):
+                pass
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.user.id
+
+
 class Reminders(commands.Cog):
     """Personal reminders that DM you or ping you in a channel."""
 
@@ -178,8 +284,21 @@ class Reminders(commands.Cog):
 
         try:
             view.message = await user.send(embed=embed, view=view)
+            return
         except discord.HTTPException:
-            log.info("Could not deliver reminder %s to user %s", reminder.get("id"), user_id)
+            pass
+
+        # DMs closed: fall back to the channel the reminder came from, if we know it.
+        fallback = self.bot.get_channel(reminder.get("fallback_channel_id") or 0)
+        if fallback is not None and fallback.permissions_for(fallback.guild.me).send_messages:
+            try:
+                view.message = await fallback.send(
+                    f"{user.mention} (I couldn't DM you)", embed=embed, view=view, allowed_mentions=mentions
+                )
+                return
+            except discord.HTTPException:
+                pass
+        log.info("Could not deliver reminder %s to user %s", reminder.get("id"), user_id)
 
     # ── Data helpers ─────────────────────────────────────────────────────────
 
@@ -193,6 +312,7 @@ class Reminders(commands.Cog):
         channel_id: Optional[int] = None,
         guild_id: Optional[int] = None,
         jump_url: Optional[str] = None,
+        fallback_channel_id: Optional[int] = None,
     ) -> Optional[int]:
         async with self.config.user_from_id(user_id).reminders() as reminders:
             if len(reminders) >= MAX_REMINDERS:
@@ -207,6 +327,7 @@ class Reminders(commands.Cog):
                     "guild_id": guild_id,
                     "channel_id": channel_id,
                     "jump_url": jump_url,
+                    "fallback_channel_id": fallback_channel_id,
                     "created_at": utcnow().isoformat(),
                 }
             )
@@ -214,6 +335,14 @@ class Reminders(commands.Cog):
 
     async def _user_tz(self, user: discord.abc.User):
         return get_tz(await self.config.user(user).timezone()) or get_tz("UTC")
+
+    async def remind_context(self, interaction: discord.Interaction, message: discord.Message):
+        """Right-click a message → Apps → Remind me."""
+        view = MessageReminderView(self, interaction.user, message)
+        view.origin = interaction
+        await interaction.response.send_message(
+            f"⏰ When should I remind you about [this message]({message.jump_url})?", view=view, ephemeral=True
+        )
 
     # ── Commands ─────────────────────────────────────────────────────────────
 

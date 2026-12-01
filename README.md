@@ -10,7 +10,7 @@ Utility cogs for [Red-DiscordBot](https://github.com/Cog-Creators/Red-DiscordBot
 
 | Cog | What it does |
 | --- | --- |
-| **reminders** | `[p]remind tomorrow 9am Call the dentist`. Natural time parsing, per-user timezones (`[p]remindtz`), recurring reminders (`daily`/`weekdays`/`weekly`/`monthly`), snooze buttons, `--dm`. Prefix + slash. |
+| **reminders** | `[p]remind tomorrow 9am Call the dentist`. Natural time parsing, per-user timezones (`[p]remindtz`), recurring reminders (`daily`/`weekdays`/`weekly`/`monthly`), snooze buttons, `--dm`, and right-click → Apps → **Remind me** on any message. Prefix + slash. |
 | **scheduledmsg** | `[p]sm #general weekdays 09:30 Stand-up!`. One-off or recurring channel messages with a per-server timezone, embeds (`--title`, `--color`), `--silent`, pause/resume and preview. |
 | **tags** | `[p]tag add rules Read #rules, {user}!`. Server tags with aliases, search, rename, slash autocomplete and variables. Tags can only ping the person who ran them. |
 | **nicktracker** | `[p]nicktrack @user`. Nickname history including joins/leaves; `[p]nicktrack search <name>` to find who used a nickname. |
