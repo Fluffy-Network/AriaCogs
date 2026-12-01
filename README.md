@@ -15,6 +15,7 @@ Utility cogs for [Red-DiscordBot](https://github.com/Cog-Creators/Red-DiscordBot
 | **tags** | `[p]tag add rules Read #rules, {user}!`. Server tags with aliases, search, rename, slash autocomplete and variables. Tags can only ping the person who ran them. |
 | **nicktracker** | `[p]nicktrack @user`. Nickname history including joins/leaves; `[p]nicktrack search <name>` to find who used a nickname. |
 | **quotes** | Right-click a message → Apps → Quote (or reply with `[p]quote`) to get a quote-card image. Includes the message's image if it has one. |
+| **birthdays** | `[p]birthday set 25/12`. Posts a birthday message and gives a per-server role for 24 hours. Per-user timezones, optional ages, upcoming list, 29 Feb handled. Admins: `[p]birthdayset channel/role/message/test`. |
 | **archivebox** | `[p]archive <url>` / `/archive` / Apps → Archive link. Sends pages to a self-hosted ArchiveBox instance. |
 
 ## Time formats (reminders & scheduledmsg)

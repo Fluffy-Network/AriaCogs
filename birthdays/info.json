@@ -1,0 +1,15 @@
+{
+    "author": ["AriaCogs"],
+    "install_msg": "Thanks for installing Birthdays! Admins: set a channel with `[p]birthdayset channel #channel` and a role with `[p]birthdayset role @Birthday`. Members: `[p]birthday set 25/12`. Use `[p]slash enablecog birthdays` and `[p]slash sync` for slash commands.",
+    "name": "Birthdays",
+    "short": "Birthday announcements and a 24-hour birthday role",
+    "description": "Members save their birthday (and timezone). On the day, the bot posts a customisable message and gives a per-server birthday role for 24 hours. Includes upcoming birthdays, 29 February handling and optional ages.",
+    "tags": ["utility", "birthdays", "fun", "roles"],
+    "requirements": ["tzdata"],
+    "hidden": false,
+    "disabled": false,
+    "min_bot_version": "3.5.0",
+    "max_bot_version": "0.0.0",
+    "min_python_version": [3, 9, 0],
+    "end_user_data_statement": "This cog stores the birthday (day, month and optionally year) and timezone you choose to set, and which servers have celebrated it. Use `[p]birthday remove` to delete it."
+}
