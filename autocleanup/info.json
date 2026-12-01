@@ -1,0 +1,15 @@
+{
+    "author": ["AriaCogs"],
+    "install_msg": "Thanks for installing AutoCleanup! Start with `[p]autocleanup add #channel 24h`. The bot needs Manage Messages and Read Message History in that channel.",
+    "name": "AutoCleanup",
+    "short": "Automatically delete old messages in chosen channels",
+    "description": "Set channels to delete messages once they're older than a set age (e.g. 24h). Keeps pinned messages by default, can always keep the newest N messages, and supports pausing, manual runs and per-channel stats.",
+    "tags": ["utility", "moderation", "cleanup", "purge"],
+    "requirements": [],
+    "hidden": false,
+    "disabled": false,
+    "min_bot_version": "3.5.0",
+    "max_bot_version": "0.0.0",
+    "min_python_version": [3, 9, 0],
+    "end_user_data_statement": "This cog does not store any user data."
+}
