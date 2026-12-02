@@ -263,7 +263,8 @@ if HAS_V2:
             self._setup(reg, data, base, color)
 
             children: list = []
-            header = f"## [{embed.title}]({embed.url})" if embed.url else f"## {embed.title}"
+            # Discord doesn't render links inside headings; the "View on Garage" button covers it.
+            header = f"## {embed.title}"
             children.append(discord.ui.TextDisplay(f"{header}\n{embed.description or ''}".strip()))
 
             # Vehicle details: inline fields three to a line, like an embed grid.
