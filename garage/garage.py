@@ -148,67 +148,6 @@ class MotHistoryView(discord.ui.View):
         await interaction.response.edit_message(embed=self.embed(), view=self)
 
 
-class VehicleView(discord.ui.View):
-    def __init__(self, cog: "Garage", reg: str, data: dict, base: str, color: discord.Color):
-        super().__init__(timeout=900)
-        self.cog, self.reg, self.data, self.base, self.color = cog, reg, data, base, color
-        self.message: Optional[discord.Message] = None
-        tests = (data.get("mot") or {}).get("motTests") or []
-        if not tests:
-            self.remove_item(self.history)
-        if not [t for t in tests if _miles(t) is not None]:
-            self.remove_item(self.mileage)
-        # Only offer bus info for buses/coaches (type approval M2/M3), or when the type is unknown.
-        approval = ((data.get("vehicle") or {}).get("typeApproval") or "").upper()
-        if approval and not approval.startswith(("M2", "M3")):
-            self.remove_item(self.bus)
-        self.add_item(discord.ui.Button(label="View on Garage", emoji="🌐", url=f"{base}/results/{quote(reg)}"))
-
-    async def on_timeout(self):
-        if self.message:
-            for item in self.children:
-                if not getattr(item, "url", None):
-                    item.disabled = True
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
-
-    @discord.ui.button(label="MOT history", emoji="🔧", style=discord.ButtonStyle.primary)
-    async def history(self, interaction: discord.Interaction, button: discord.ui.Button):
-        tests = (self.data.get("mot") or {}).get("motTests") or []
-        view = MotHistoryView(self.reg, tests, self.color)
-        await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
-
-    @discord.ui.button(label="Mileage", emoji="📈", style=discord.ButtonStyle.secondary)
-    async def mileage(self, interaction: discord.Interaction, button: discord.ui.Button):
-        tests = (self.data.get("mot") or {}).get("motTests") or []
-        await interaction.response.send_message(embed=mileage_embed(self.reg, tests, self.color), ephemeral=True)
-
-    @discord.ui.button(label="Bus info", emoji="🚌", style=discord.ButtonStyle.secondary)
-    async def bus(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            info = await self.cog.api(self.base, "bustimes", self.reg)
-        except GarageError as e:
-            return await interaction.followup.send(f"❌ {e}", ephemeral=True)
-        if not info.get("found"):
-            button.disabled = True
-            if self.message:
-                try:
-                    await self.message.edit(view=self)
-                except discord.HTTPException:
-                    pass
-            return await interaction.followup.send("🚌 This vehicle isn't listed on bustimes.org.", ephemeral=True)
-        photos, note = await self.cog.flickr_photos(self.reg)
-        if HAS_V2:
-            try:
-                return await interaction.followup.send(view=bus_layout(self.reg, info, photos, note), ephemeral=True)
-            except discord.HTTPException:
-                log.warning("Components V2 bus layout failed; falling back to embeds", exc_info=True)
-        await interaction.followup.send(embeds=bus_embeds(self.reg, info, photos, note), ephemeral=True)
-
-
 def mileage_embed(reg: str, tests: List[dict], color: discord.Color) -> discord.Embed:
     readings = [(_date(t.get("completedDate")), _miles(t)) for t in tests]
     readings = sorted([(d, m) for d, m in readings if d and m is not None])
@@ -242,97 +181,154 @@ def mileage_embed(reg: str, tests: List[dict], color: discord.Color) -> discord.
     return e
 
 
-def bus_embeds(reg: str, info: dict, photos: List[dict], flickr_note: Optional[str] = None) -> List[discord.Embed]:
-    """Bus details plus up to 4 Flickr photos. Embeds sharing one URL show as a single image gallery."""
-    main = bus_embed(reg, info)
-    gallery_url = main.url or f"https://www.flickr.com/search/?text={quote(clean_query(reg))}"
-    main.url = gallery_url
-    if not photos:
-        if flickr_note:
-            main.add_field(name="📷 Photos", value=flickr_note, inline=False)
-        return [main]
-    credits = []
-    for p in photos:
-        taken = p.get("taken")
-        when = taken.strftime("%d %b %Y") if taken else "date unknown"
-        credits.append(f"[{when}]({p['page']}) by {discord.utils.escape_markdown(p['owner'])}")
-    main.add_field(name=f"📷 Latest photos on Flickr", value="\n".join(credits)[:1024], inline=False)
-    main.set_image(url=photos[0]["image"])
-    embeds = [main]
-    for p in photos[1:]:
-        embeds.append(discord.Embed(url=gallery_url).set_image(url=p["image"]))
-    return embeds
-
-
 HAS_V2 = hasattr(discord.ui, "LayoutView") and hasattr(discord.ui, "MediaGallery")
 
 
-def bus_layout(reg: str, info: dict, photos: List[dict], flickr_note: Optional[str] = None):
-    """Components V2 layout: bus details + a real media gallery (up to 10 images, 4 used)."""
+def _bus_lines(reg: str, info: dict) -> Tuple[str, List[str]]:
     v = info["vehicle"]
     fleet = v.get("fleetCode") or v.get("fleetNumber")
-    title = f"## 🚌 {v.get('operator') or 'Bus'}" + (f" #{fleet}" if fleet else "")
-    details = [f"**{pretty_reg(reg)}**" + (f" · {v['vehicleType']}" if v.get("vehicleType") else "")]
+    heading = f"🚌 {v.get('operator') or 'Bus'}" + (f" #{fleet}" if fleet else "")
+    lines = []
+    if v.get("vehicleType"):
+        lines.append(f"**Model:** {v['vehicleType']}")
     extra = []
     if (v.get("livery") or {}).get("name"):
-        extra.append(f"Livery: {v['livery']['name']}")
+        extra.append(f"**Livery:** {v['livery']['name']}")
     if v.get("branding"):
-        extra.append(f"Branding: {v['branding']}")
-    if v.get("withdrawn"):
-        extra.append("**Withdrawn**")
+        extra.append(f"**Branding:** {v['branding']}")
     if extra:
-        details.append(" · ".join(extra))
-    if v.get("notes"):
-        details.append(f"-# {str(v['notes'])[:300]}")
-    text = discord.ui.TextDisplay(title + "\n" + "\n".join(details))
-
-    if v.get("url"):
-        header = discord.ui.Section(text, accessory=discord.ui.Button(label="bustimes.org", url=v["url"]))
-    else:
-        header = text
-    children = [header]
-
-    if photos:
-        children.append(discord.ui.Separator())
-        items = []
-        for p in photos:
-            taken = p["taken"].strftime("%d %b %Y") if p.get("taken") else "Date unknown"
-            items.append(discord.MediaGalleryItem(p["image"], description=f"{taken} · {p['owner']}"[:256]))
-        children.append(discord.ui.MediaGallery(*items))
-        credits = []
-        for p in photos:
-            when = p["taken"].strftime("%d %b %Y") if p.get("taken") else "date unknown"
-            credits.append(f"[{when}]({p['page']}) by {discord.utils.escape_markdown(p['owner'])}")
-        children.append(discord.ui.TextDisplay("-# 📷 Latest photos on Flickr · " + " · ".join(credits)))
-    elif flickr_note:
-        children.append(discord.ui.TextDisplay(f"-# 📷 {flickr_note}"))
-
-    layout = discord.ui.LayoutView(timeout=None)
-    layout.add_item(discord.ui.Container(*children, accent_colour=discord.Color(0x1E88E5)))
-    return layout
-
-
-def bus_embed(reg: str, info: dict) -> discord.Embed:
-    v = info["vehicle"]
-    fleet = v.get("fleetCode") or v.get("fleetNumber")
-    e = discord.Embed(
-        title=f"🚌 {v.get('operator') or 'Bus'}" + (f" #{fleet}" if fleet else ""),
-        url=v.get("url"),
-        color=discord.Color(0x1E88E5),
-    )
-    e.add_field(name="Registration", value=pretty_reg(reg))
-    if v.get("vehicleType"):
-        e.add_field(name="Type", value=v["vehicleType"])
-    if (v.get("livery") or {}).get("name"):
-        e.add_field(name="Livery", value=v["livery"]["name"])
-    if v.get("branding"):
-        e.add_field(name="Branding", value=v["branding"])
+        lines.append(" · ".join(extra))
     if v.get("withdrawn"):
-        e.add_field(name="Status", value="Withdrawn")
+        lines.append("**Withdrawn**")
     if v.get("notes"):
-        e.add_field(name="Notes", value=str(v["notes"])[:1024], inline=False)
-    e.set_footer(text="Data from bustimes.org")
-    return e
+        lines.append(f"-# {str(v['notes'])[:300]}")
+    return heading, lines
+
+
+def _photo_credits(photos: List[dict]) -> str:
+    out = []
+    for p in photos:
+        when = p["taken"].strftime("%d %b %Y") if p.get("taken") else "date unknown"
+        out.append(f"[{when}]({p['page']}) by {discord.utils.escape_markdown(p['owner'])}")
+    return " · ".join(out)
+
+
+class _CardButtons:
+    """Shared button callbacks for the V2 card and the embed fallback."""
+
+    def _setup(self, reg: str, data: dict, base: str, color: discord.Color):
+        self.reg, self.data, self.base, self.color = reg, data, base, color
+        self.message: Optional[discord.Message] = None
+        tests = (data.get("mot") or {}).get("motTests") or []
+        self.buttons = []
+        if tests:
+            b = discord.ui.Button(label="MOT history", emoji="🔧", style=discord.ButtonStyle.primary)
+            b.callback = self._history
+            self.buttons.append(b)
+        if [t for t in tests if _miles(t) is not None]:
+            b = discord.ui.Button(label="Mileage", emoji="📈", style=discord.ButtonStyle.secondary)
+            b.callback = self._mileage
+            self.buttons.append(b)
+        self.buttons.append(discord.ui.Button(label="View on Garage", emoji="🌐", url=f"{base}/results/{quote(reg)}"))
+
+    async def _history(self, interaction: discord.Interaction):
+        tests = (self.data.get("mot") or {}).get("motTests") or []
+        view = MotHistoryView(self.reg, tests, self.color)
+        await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
+
+    async def _mileage(self, interaction: discord.Interaction):
+        tests = (self.data.get("mot") or {}).get("motTests") or []
+        await interaction.response.send_message(embed=mileage_embed(self.reg, tests, self.color), ephemeral=True)
+
+    async def _disable(self):
+        if not self.message:
+            return
+        for b in self.buttons:
+            if not b.url:
+                b.disabled = True
+        try:
+            await self.message.edit(view=self)
+        except discord.HTTPException:
+            pass
+
+
+if HAS_V2:
+
+    class VehicleLayout(_CardButtons, discord.ui.LayoutView):
+        """The whole lookup as one Components V2 card, with bus info and photos inline."""
+
+        def __init__(self, reg: str, data: dict, base: str, color: discord.Color, embed: discord.Embed,
+                     bus: Optional[dict], photos: List[dict], photo_note: Optional[str]):
+            super().__init__(timeout=900)
+            self._setup(reg, data, base, color)
+
+            children: list = []
+            header = f"## [{embed.title}]({embed.url})" if embed.url else f"## {embed.title}"
+            children.append(discord.ui.TextDisplay(f"{header}\n{embed.description or ''}".strip()))
+
+            # Vehicle details: inline fields three to a line, like an embed grid.
+            def flat(value: str) -> str:
+                value = re.sub(r"\n-# (.+)", r" (\1)", value)
+                return value.replace("\n", ", ")
+
+            inline = [f"**{f.name}:** {flat(f.value)}" for f in embed.fields if f.inline]
+            rows = [" · ".join(inline[i:i + 3]) for i in range(0, len(inline), 3)]
+            if rows:
+                children.append(discord.ui.Separator())
+                children.append(discord.ui.TextDisplay("\n".join(rows)))
+
+            if bus:
+                heading, lines = _bus_lines(reg, bus)
+                children.append(discord.ui.Separator())
+                text = discord.ui.TextDisplay(f"### {heading}\n" + "\n".join(lines))
+                url = bus["vehicle"].get("url")
+                children.append(
+                    discord.ui.Section(text, accessory=discord.ui.Button(label="bustimes.org", url=url)) if url else text
+                )
+                if photos:
+                    items = [
+                        discord.MediaGalleryItem(
+                            p["image"],
+                            description=f"{p['taken'].strftime('%d %b %Y') if p.get('taken') else 'Date unknown'} · {p['owner']}"[:256],
+                        )
+                        for p in photos
+                    ]
+                    children.append(discord.ui.MediaGallery(*items))
+                    children.append(discord.ui.TextDisplay(f"-# 📷 Latest on Flickr · {_photo_credits(photos)}"))
+                elif photo_note:
+                    children.append(discord.ui.TextDisplay(f"-# 📷 {photo_note}"))
+
+            children.append(discord.ui.TextDisplay(f"-# {embed.footer.text}"))
+            children.append(discord.ui.ActionRow(*self.buttons))
+            self.add_item(discord.ui.Container(*children, accent_colour=color))
+
+        async def on_timeout(self):
+            await self._disable()
+
+
+class VehicleView(_CardButtons, discord.ui.View):
+    """Embed fallback for discord.py versions without Components V2."""
+
+    def __init__(self, reg: str, data: dict, base: str, color: discord.Color):
+        super().__init__(timeout=900)
+        self._setup(reg, data, base, color)
+        for b in self.buttons:
+            self.add_item(b)
+
+    async def on_timeout(self):
+        await self._disable()
+
+
+def add_bus_to_embed(embed: discord.Embed, reg: str, bus: dict, photos: List[dict], photo_note: Optional[str]):
+    heading, lines = _bus_lines(reg, bus)
+    url = bus["vehicle"].get("url")
+    value = "\n".join(lines) + (f"\n[View on bustimes.org]({url})" if url else "")
+    embed.add_field(name=heading, value=value[:1024] or "—", inline=False)
+    if photos:
+        embed.set_image(url=photos[0]["image"])
+        embed.add_field(name="📷 Latest on Flickr", value=_photo_credits(photos)[:1024], inline=False)
+    elif photo_note:
+        embed.add_field(name="📷 Photos", value=photo_note, inline=False)
 
 
 # ── Cog ──────────────────────────────────────────────────────────────────────
@@ -503,7 +499,9 @@ class Garage(commands.Cog):
             lines.append("✈️ **Marked for export**")
 
         color = [GREEN, AMBER, RED][severity]
-        e = discord.Embed(title=f"🚗 {pretty_reg(reg)} · {name}", description="\n".join(lines), color=color)
+        approval = (v.get("typeApproval") or "").upper()
+        icon = "🚌" if approval.startswith(("M2", "M3")) else "🏍️" if approval.startswith("L") else "🚚" if approval.startswith("N") else "🚗"
+        e = discord.Embed(title=f"{icon} {pretty_reg(reg)} · {name}", description="\n".join(lines), color=color)
         e.url = f"{(data.get('_base') or DEFAULT_URL)}/results/{quote(clean_query(reg))}"
 
         def add(label, value, inline=True):
@@ -548,7 +546,8 @@ class Garage(commands.Cog):
         """Look up a UK vehicle by registration or VIN.
 
         Shows tax and MOT status, vehicle details, recalls and mileage, with
-        buttons for full MOT history, mileage history and bus info.
+        buttons for full MOT history and mileage history. Buses also show their
+        bustimes.org details and the latest photos from Flickr.
         """
         query = clean_query(registration)
         if not 2 <= len(query) <= 17:
@@ -559,10 +558,35 @@ class Garage(commands.Cog):
                 data = await self.api(base, "check", query)
             except GarageError as e:
                 return await ctx.send(f"❌ {e}", ephemeral=True)
-        data["_base"] = base
-        reg, embed, color = self.vehicle_embed(query, data)
-        view = VehicleView(self, reg, data, base, color)
+            data["_base"] = base
+            reg, embed, color = self.vehicle_embed(query, data)
+            bus, photos, photo_note = await self._bus_extras(base, reg, data)
+
+        if HAS_V2:
+            view = VehicleLayout(reg, data, base, color, embed, bus, photos, photo_note)
+            try:
+                view.message = await ctx.send(view=view)
+                return
+            except discord.HTTPException:
+                log.warning("Components V2 card failed; falling back to an embed", exc_info=True)
+        if bus:
+            add_bus_to_embed(embed, reg, bus, photos, photo_note)
+        view = VehicleView(reg, data, base, color)
         view.message = await ctx.send(embed=embed, view=view)
+
+    async def _bus_extras(self, base: str, reg: str, data: dict):
+        """For buses/coaches, fetch bustimes.org info and the latest Flickr photos."""
+        approval = ((data.get("vehicle") or {}).get("typeApproval") or "").upper()
+        if approval and not approval.startswith(("M2", "M3")):
+            return None, [], None
+        try:
+            bus = await self.api(base, "bustimes", reg)
+        except GarageError:
+            return None, [], None
+        if not bus.get("found") or not bus.get("vehicle"):
+            return None, [], None
+        photos, note = await self.flickr_photos(reg)
+        return bus, photos, note
 
     @vehicle.error
     async def vehicle_error(self, ctx: commands.Context, error):
