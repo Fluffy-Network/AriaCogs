@@ -181,6 +181,59 @@ def mileage_embed(reg: str, tests: List[dict], color: discord.Color) -> discord.
     return e
 
 
+def detail_lines(data: dict) -> List[str]:
+    """Vehicle details grouped into a few themed lines for the V2 card."""
+    v = data.get("vehicle") or {}
+    m = data.get("mot") or {}
+    tests = m.get("motTests") or []
+    lines = []
+
+    # 🚘 What it is
+    spec = []
+    year = v.get("yearOfManufacture") or (m.get("manufactureDate") or "")[:4]
+    if year:
+        spec.append(str(year))
+    for value in (v.get("colour") or m.get("primaryColour"), v.get("fuelType") or m.get("fuelType")):
+        if value:
+            spec.append(_title(value))
+    cc = v.get("engineCapacity") or m.get("engineSize")
+    if cc and str(cc).isdigit() and int(cc) > 0:
+        spec.append(f"{humanize_number(int(cc))} cc")
+    if v.get("co2Emissions"):
+        spec.append(f"{v['co2Emissions']} g/km CO₂")
+    if v.get("euroStatus"):
+        spec.append(v["euroStatus"])
+    if spec:
+        lines.append("🚘 " + " · ".join(spec))
+
+    # 📅 Paperwork
+    papers = []
+    first = _date(v.get("monthOfFirstRegistration") or m.get("registrationDate") or m.get("firstUsedDate"))
+    if first:
+        papers.append(f"Registered {first.strftime('%B %Y')}")
+    v5c = _date(v.get("dateOfLastV5CIssued"))
+    if v5c:
+        papers.append(f"Last V5C {_ts(v5c)}")
+    if papers:
+        lines.append("📅 " + " · ".join(papers))
+
+    # 🔧 MOT record
+    if tests:
+        last = tests[0]
+        passes = sum(1 for t in tests if t.get("testResult") == "PASSED")
+        result = "✅" if last.get("testResult") == "PASSED" else "❌"
+        lines.append(
+            f"🔧 Last MOT {_ts(_date(last.get('completedDate')))} {result} · "
+            f"{passes} passed, {len(tests) - passes} failed"
+        )
+
+    # 🛣️ Mileage
+    miles = next((_miles(t) for t in tests if _miles(t) is not None), None)
+    if miles is not None:
+        lines.append(f"🛣️ {humanize_number(miles)} miles at last MOT")
+    return lines
+
+
 HAS_V2 = hasattr(discord.ui, "LayoutView") and hasattr(discord.ui, "MediaGallery")
 
 
@@ -267,13 +320,7 @@ if HAS_V2:
             header = f"## {embed.title}"
             children.append(discord.ui.TextDisplay(f"{header}\n{embed.description or ''}".strip()))
 
-            # Vehicle details: inline fields three to a line, like an embed grid.
-            def flat(value: str) -> str:
-                value = re.sub(r"\n-# (.+)", r" (\1)", value)
-                return value.replace("\n", ", ")
-
-            inline = [f"**{f.name}:** {flat(f.value)}" for f in embed.fields if f.inline]
-            rows = [" · ".join(inline[i:i + 3]) for i in range(0, len(inline), 3)]
+            rows = detail_lines(data)
             if rows:
                 children.append(discord.ui.Separator())
                 children.append(discord.ui.TextDisplay("\n".join(rows)))
