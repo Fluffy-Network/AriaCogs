@@ -394,10 +394,15 @@ class Garage(commands.Cog):
             "extras": "date_taken,owner_name,path_alias,url_l,url_c,url_z",
             **params,
         }
-        async with self.session.get(FLICKR_API, params=query, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            data = await resp.json(content_type=None)
+        for attempt in range(2):
+            async with self.session.get(FLICKR_API, params=query, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                data = await resp.json(content_type=None)
+            # 105 = "service currently unavailable" (temporary); try once more after a pause.
+            if data.get("stat") == "ok" or str(data.get("code")) != "105" or attempt:
+                break
+            await asyncio.sleep(1.5)
         if data.get("stat") != "ok":
-            raise GarageError(f"Flickr: {data.get('message', 'unknown error')}")
+            raise GarageError(f"Flickr error {data.get('code', '?')}: {data.get('message', 'unknown error')}")
         return data.get("photos", {}).get("photo", [])
 
     async def flickr_photos(self, reg: str) -> Tuple[List[dict], Optional[str]]:
@@ -414,11 +419,22 @@ class Garage(commands.Cog):
         searches = [{"tags": reg.lower()}, {"text": f'"{pretty_reg(reg)}"'}]
         if pretty_reg(reg) != reg:
             searches.append({"text": reg})
-        try:
-            results = await asyncio.gather(*(self._flickr_search(key, **p) for p in searches))
-        except (GarageError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
-            log.warning("Flickr search failed for %s: %s", reg, e)
-            return [], "Couldn't load photos from Flickr right now."
+        outcomes = await asyncio.gather(*(self._flickr_search(key, **p) for p in searches), return_exceptions=True)
+        results, failures = [], []
+        for params, outcome in zip(searches, outcomes):
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.TimeoutError):
+                    reason = "Flickr took too long to respond"
+                elif isinstance(outcome, GarageError):
+                    reason = str(outcome)
+                else:
+                    reason = f"{type(outcome).__name__}: {outcome}"
+                log.warning("Flickr search %s failed for %s: %s", params, reg, reason)
+                failures.append(reason)
+            else:
+                results.append(outcome)
+        if not results:  # every search failed: report why, and don't cache it
+            return [], f"Couldn't load photos — {failures[0]}"[:300]
 
         seen, photos = set(), []
         for p in (p for batch in results for p in batch):
