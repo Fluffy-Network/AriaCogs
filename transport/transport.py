@@ -32,6 +32,7 @@ RTT_HOUR_RESERVE = 15
 BUSTIMES = "https://bustimes.org"
 USER_AGENT = "AriaCogs-Transport/1.0 (Red-DiscordBot cog)"
 TRAIN_ROWS = 8
+TRAIN_ROWS_DETAILED = 10
 BUS_ROWS = 10
 CACHE_SECONDS = 30
 try:
@@ -138,29 +139,57 @@ def _hm(dt: Optional[datetime]) -> str:
     return dt.strftime("%H:%M") if dt else "--:--"
 
 
-def _departs(service: dict) -> bool:
-    """Keep services that actually leave from here with passengers."""
+def _event(service: dict, detailed: bool) -> Tuple[str, dict]:
+    """The movement at this station to show: ('dep'|'pass'|'arr', time block)."""
+    t = service.get("temporalData") or {}
+    if t.get("departure"):
+        return "dep", t["departure"]
+    if detailed and t.get("pass"):
+        return "pass", t["pass"]
+    if detailed and t.get("arrival"):
+        return "arr", t["arrival"]
+    return "", {}
+
+
+def _include(service: dict, detailed: bool) -> bool:
+    """Normal mode: passenger departures only. Detailed mode: every movement."""
+    kind, block = _event(service, detailed)
+    if not kind:
+        return False
+    if detailed:
+        return True
     t = service.get("temporalData") or {}
     if t.get("displayAs") in ("TERMINATES", "PASS"):
         return False
-    meta = service.get("scheduleMetadata") or {}
-    if meta.get("inPassengerService") is False:
+    if (service.get("scheduleMetadata") or {}).get("inPassengerService") is False:
         return False
-    dep = t.get("departure") or {}
-    return bool(dep.get("scheduleAdvertised") or dep.get("scheduleInternal"))
+    return bool(block.get("scheduleAdvertised") or block.get("scheduleInternal"))
 
 
-def _train_status(service: dict) -> str:
+def _sched(block: dict, detailed: bool) -> Optional[datetime]:
+    key = ("scheduleInternal", "scheduleAdvertised") if detailed else ("scheduleAdvertised", "scheduleInternal")
+    return _local(block.get(key[0]) or block.get(key[1]))
+
+
+def _wtt(dt: Optional[datetime]) -> str:
+    """Working-timetable style: half minutes shown as ½."""
+    if not dt:
+        return "--:--"
+    return dt.strftime("%H:%M") + ("½" if dt.second >= 30 else "")
+
+
+def _train_status(service: dict, kind: str = "dep", block: Optional[dict] = None, detailed: bool = False) -> str:
     t = service.get("temporalData") or {}
-    dep = t.get("departure") or {}
-    sched = _local(dep.get("scheduleAdvertised") or dep.get("scheduleInternal"))
-    if dep.get("isCancelled") or t.get("displayAs") == "CANCELLED":
+    block = block if block is not None else (t.get("departure") or {})
+    sched = _sched(block, detailed)
+    if block.get("isCancelled") or t.get("displayAs") == "CANCELLED":
         return "❌ **Cancelled**"
-    actual = _local(dep.get("realtimeActual"))
+    actual = _local(block.get("realtimeActual"))
+    verb = {"dep": "Departed", "pass": "Passed", "arr": "Arrived"}.get(kind, "Departed")
     if actual:
-        late = dep.get("realtimeAdvertisedLateness")
-        return f"🚀 Departed {_hm(actual)}" + (f" (+{late})" if late and late > 0 else "")
-    expected = _local(dep.get("realtimeForecast") or dep.get("realtimeEstimate"))
+        late = int((actual - sched).total_seconds() // 60) if sched else 0
+        return f"✔️ {verb} {_hm(actual)}" + (f" (+{late})" if late >= 1 else "")
+    expected = _local(block.get("realtimeForecast") or block.get("realtimeEstimate"))
     status = {
         "APPROACHING": "approaching", "ARRIVING": "arriving", "AT_PLATFORM": "at platform",
         "DEPART_PREPARING": "preparing to leave", "DEPART_READY": "ready to leave", "DEPARTING": "departing",
@@ -172,9 +201,20 @@ def _train_status(service: dict) -> str:
         late = int((expected - sched).total_seconds() // 60)
         if late >= 2:
             return f"🟠 Exp **{_hm(expected)}** (+{late}){extra}"
-    if dep.get("realtimeNoReport") and not expected:
+    if block.get("realtimeNoReport") and not expected:
         return f"⚪ No report{extra}"
     return f"🟢 On time{extra}"
+
+
+def _kind_icon(service: dict) -> str:
+    """Icon from the headcode's class digit (and passenger status)."""
+    meta = service.get("scheduleMetadata") or {}
+    head = (meta.get("trainReportingIdentity") or " ")[0]
+    if meta.get("modeType") in ("REPLACEMENT_BUS", "BUS", "SCHEDULED_BUS"):
+        return "🚌 "
+    if meta.get("inPassengerService") is not False:
+        return ""
+    return {"0": "🚂 ", "3": "🛠️ ", "4": "📦 ", "5": "⬛ ", "6": "📦 ", "7": "📦 ", "8": "📦 "}.get(head, "⚙️ ")
 
 
 def _uid(service: dict) -> str:
@@ -205,41 +245,63 @@ def _allocation_text(service: dict, allocations: Optional[list]) -> str:
     return "🚃 " + " · ".join(parts) if parts else ""
 
 
-def departing(services: List[dict]) -> List[dict]:
-    return [s for s in services if _departs(s)][:TRAIN_ROWS]
+def departing(services: List[dict], detailed: bool = False) -> List[dict]:
+    rows = TRAIN_ROWS_DETAILED if detailed else TRAIN_ROWS
+    return [s for s in services if _include(s, detailed)][:rows]
 
 
-def train_lines(services: List[dict], allocations: Optional[Dict[str, list]] = None) -> List[str]:
+def train_lines(services: List[dict], allocations: Optional[Dict[str, list]] = None, detailed: bool = False) -> List[str]:
     lines = []
     allocations = allocations or {}
-    for s in departing(services):
+    for s in departing(services, detailed):
         t = s.get("temporalData") or {}
-        dep = t.get("departure") or {}
+        kind, block = _event(s, detailed)
         meta = s.get("scheduleMetadata") or {}
         loc = s.get("locationMetadata") or {}
         dest = " & ".join((d.get("location") or {}).get("description", "?") for d in s.get("destination") or []) or "?"
-        plat = (loc.get("platform") or {})
-        platform = plat.get("actual") or plat.get("planned")
+        plat = loc.get("platform") or {}
+        platform = plat.get("actual") or plat.get("forecast") or plat.get("planned")
         if not platform:
             plat_text = "Plat –"
-        elif plat.get("actual") and plat.get("planned") and plat["actual"] != plat["planned"]:
+        elif plat.get("planned") and platform != plat["planned"]:
             plat_text = f"Plat **{platform}** (was {plat['planned']})"
         else:
             plat_text = f"Plat **{platform}**"
-        mode = meta.get("modeType")
-        icon = "🚌 " if mode in ("REPLACEMENT_BUS", "BUS", "SCHEDULED_BUS") else ""
-        line = f"`{_hm(_local(dep.get('scheduleAdvertised') or dep.get('scheduleInternal')))}` {icon}**{dest}** · {plat_text} · {_train_status(s)}"
+        when = _wtt(_sched(block, True)) if detailed else _hm(_sched(block, False))
+        if kind == "arr":
+            origin = " & ".join((o.get("location") or {}).get("description", "?") for o in s.get("origin") or []) or "?"
+            label = f"🏁 from **{origin}** · terminates"
+        elif kind == "pass":
+            label = f"**{dest}** · ⏩ passes"
+        else:
+            label = f"**{dest}**"
+        line = f"`{when}` {_kind_icon(s)}{label}"
+        line += f" · {plat_text} · {_train_status(s, kind, block, detailed)}"
+
         sub = []
-        if (meta.get("operator") or {}).get("name"):
-            sub.append(meta["operator"]["name"])
+        operator = (meta.get("operator") or {})
+        if operator.get("name"):
+            sub.append(operator["name"])
+        elif detailed and operator.get("code"):
+            sub.append("Freight" if operator["code"] == "ZZ" else operator["code"])
         if meta.get("trainReportingIdentity"):
             sub.append(f"`{meta['trainReportingIdentity']}`")
+        if detailed:
+            route = (loc.get("line") or loc.get("path") or {}).get("planned")
+            if route:
+                sub.append(f"{'line' if loc.get('line') else 'path'} {route}")
+            if meta.get("stpIndicator") and meta["stpIndicator"] != "WTT":
+                sub.append(meta["stpIndicator"])
+            if meta.get("runsAsRequired"):
+                sub.append("runs as required")
+            if meta.get("inPassengerService") is False and _kind_icon(s) in ("⬛ ", ""):
+                sub.append("empty stock")
         allocation = _allocation_text(s, allocations.get(_uid(s)))
         if allocation:
             sub.append(allocation)
         elif loc.get("numberOfVehicles"):
             sub.append(f"{loc['numberOfVehicles']} coaches")
-        if mode == "REPLACEMENT_BUS":
+        if meta.get("modeType") == "REPLACEMENT_BUS":
             sub.append("replacement bus")
         for r in s.get("reasons") or []:
             if r.get("shortText"):
@@ -251,12 +313,15 @@ def train_lines(services: List[dict], allocations: Optional[Dict[str, list]] = N
     return lines
 
 
-def train_header(location: dict, to_name: Optional[str]) -> str:
+def train_header(location: dict, to_name: Optional[str], detailed: bool = False) -> str:
     codes = location.get("shortCodes") or []
     title = f"## 🚆 {location.get('description', 'Departures')}" + (f" ({codes[0]})" if codes else "")
+    sub = []
     if to_name:
-        title += f"\n**Trains to {to_name}**"
-    return title
+        sub.append(f"**Trains to {to_name}**")
+    if detailed:
+        sub.append("**All movements** · working times")
+    return title + ("\n" + " · ".join(sub) if sub else "")
 
 
 def train_alerts(status: dict) -> List[str]:
@@ -268,17 +333,17 @@ def train_alerts(status: dict) -> List[str]:
     return alerts
 
 
-def rtt_url(crs: str, to_crs: Optional[str]) -> str:
-    url = f"https://www.realtimetrains.co.uk/search/simple/gb-nr:{crs}"
+def rtt_url(crs: str, to_crs: Optional[str], detailed: bool = False) -> str:
+    url = f"https://www.realtimetrains.co.uk/search/{'detailed' if detailed else 'simple'}/gb-nr:{crs}"
     return url + (f"/to/gb-nr:{to_crs}" if to_crs else "")
 
 
-def train_embed(data: dict, crs: str, to_crs: Optional[str], to_name: Optional[str], allocations: Optional[Dict[str, list]] = None) -> discord.Embed:
+def train_embed(data: dict, crs: str, to_crs: Optional[str], to_name: Optional[str], allocations: Optional[Dict[str, list]] = None, detailed: bool = False) -> discord.Embed:
     location = (data.get("query") or {}).get("location") or {"description": crs, "shortCodes": [crs]}
-    lines = train_lines(data.get("services") or [], allocations)
+    lines = train_lines(data.get("services") or [], allocations, detailed)
     desc = "\n".join(lines) if lines else "No departures in the next two hours."
-    title = train_header(location, to_name).replace("## ", "").replace("\n**", " · ").replace("**", "")
-    e = discord.Embed(title=title, url=rtt_url(crs, to_crs), description=desc[:4000], color=TRAIN_COLOUR)
+    title = train_header(location, to_name, detailed).replace("## ", "").replace("\n**", " · ").replace("**", "")
+    e = discord.Embed(title=title, url=rtt_url(crs, to_crs, detailed), description=desc[:4000], color=TRAIN_COLOUR)
     for alert in train_alerts(data.get("systemStatus"))[:2]:
         e.add_field(name="⚠️ Notice", value=alert, inline=False)
     e.set_footer(text="Live data from Realtime Trains")
@@ -538,11 +603,13 @@ class Transport(commands.Cog):
         hour = r["hour"] if time.time() - r["at"] < 3600 else 100
         return max(0, min(minute - RTT_MINUTE_RESERVE, hour - RTT_HOUR_RESERVE))
 
-    async def rail_board(self, crs: str, to_crs: Optional[str]) -> dict:
+    async def rail_board(self, crs: str, to_crs: Optional[str], detailed: bool = False) -> dict:
         params = {"code": crs, "timeWindow": "120"}
         if to_crs:
             params["filterTo"] = to_crs
-        key = f"rtt:{crs}:{to_crs}"
+        if detailed:
+            params["detailed"] = "true"
+        key = f"rtt:{crs}:{to_crs}:{detailed}"
         hit = self._cache.get(key)
         if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
             return hit[1]
@@ -570,7 +637,9 @@ class Transport(commands.Cog):
             if hit and time.monotonic() - hit[0] < ALLOC_CACHE_SECONDS:
                 if hit[1]:
                     out[uid] = hit[1]
-            elif svc.get("locationMetadata", {}).get("allocationIndex") is not None:
+            elif (svc.get("locationMetadata") or {}).get("allocationIndex") is not None and (
+                (svc.get("scheduleMetadata") or {}).get("inPassengerService") is not False
+            ):
                 to_fetch.append(uid)
         budget = min(ALLOC_PER_BOARD, self._rtt_spare())
         for uid in to_fetch[:budget]:
@@ -602,47 +671,75 @@ class Transport(commands.Cog):
                 return None, None, f"I couldn't find a station called **{parts[1]}**."
         return frm, to, None
 
-    async def train_message(self, crs: str, to: Optional[Tuple[str, str]]) -> dict:
+    async def train_message(self, crs: str, to: Optional[Tuple[str, str]], detailed: bool = False) -> dict:
         to_crs, to_name = (to if to else (None, None))
-        data = await self.rail_board(crs, to_crs)
+        data = await self.rail_board(crs, to_crs, detailed)
         location = (data.get("query") or {}).get("location") or {
             "description": self.stations.by_crs.get(crs, crs), "shortCodes": [crs],
         }
         updated = datetime.now(UK_TZ).strftime("%H:%M") if UK_TZ else datetime.now().strftime("%H:%M")
         footer = f"Live data from Realtime Trains · updated {updated}"
-        shown = departing(data.get("services") or [])
+        if detailed:
+            footer += " · 📦 freight ⬛ empty stock 🚂 light engine 🛠️ test/engineering"
+        shown = departing(data.get("services") or [], detailed)
         allocations = await self.allocations_for(shown) if shown else {}
-        lines = train_lines(data.get("services") or [], allocations) or ["No departures in the next two hours."]
-        if HAS_V2:
-            refresh = discord.ui.Button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary)
-            link = discord.ui.Button(label="Realtime Trains", emoji="🌐", url=rtt_url(crs, to_crs))
+        empty = "Nothing scheduled in the next two hours." if detailed else "No departures in the next two hours."
+        lines = train_lines(data.get("services") or [], allocations, detailed) or [empty]
+        if not HAS_V2:
+            return {"embed": train_embed(data, crs, to_crs, to_name, allocations, detailed)}
 
-            async def do_refresh(interaction: discord.Interaction):
-                await interaction.response.defer()
-                self._cache.pop(f"rtt:{crs}:{to_crs}", None)
-                try:
-                    msg = await self.train_message(crs, to)
-                except TransportError as e:
-                    return await interaction.followup.send(f"❌ {e}", ephemeral=True)
-                await interaction.edit_original_response(**msg)
+        refresh = discord.ui.Button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary)
+        toggle = discord.ui.Button(
+            label="Passenger only" if detailed else "All movements",
+            emoji="🚆" if detailed else "🔍",
+            style=discord.ButtonStyle.secondary,
+        )
+        link = discord.ui.Button(label="Realtime Trains", emoji="🌐", url=rtt_url(crs, to_crs, detailed))
 
-            refresh.callback = do_refresh
-            layout = _make_layout(
-                train_header(location, to_name), lines, train_alerts(data.get("systemStatus")),
-                footer, TRAIN_COLOUR, [discord.ui.ActionRow(refresh, link)],
-            )
-            return {"view": layout}
-        return {"embed": train_embed(data, crs, to_crs, to_name, allocations)}
+        async def redraw(interaction: discord.Interaction, want_detailed: bool, fresh: bool):
+            await interaction.response.defer()
+            if fresh:
+                self._cache.pop(f"rtt:{crs}:{to_crs}:{want_detailed}", None)
+            try:
+                msg = await self.train_message(crs, to, want_detailed)
+            except TransportError as e:
+                return await interaction.followup.send(f"❌ {e}", ephemeral=True)
+            await interaction.edit_original_response(**msg)
+
+        async def do_refresh(interaction: discord.Interaction):
+            await redraw(interaction, detailed, True)
+
+        async def do_toggle(interaction: discord.Interaction):
+            await redraw(interaction, not detailed, False)
+
+        refresh.callback = do_refresh
+        toggle.callback = do_toggle
+        layout = _make_layout(
+            train_header(location, to_name, detailed), lines, train_alerts(data.get("systemStatus")),
+            footer, TRAIN_COLOUR, [discord.ui.ActionRow(refresh, toggle, link)],
+        )
+        return {"view": layout}
 
     @commands.hybrid_command(name="trains", aliases=["train", "departures"])
     @commands.cooldown(3, 20, commands.BucketType.user)
-    @app_commands.describe(station="Station name or code, e.g. Manchester Piccadilly or MAN", to="Only trains calling at this station")
-    async def trains(self, ctx: commands.Context, *, station: str, to: Optional[str] = None):
+    @app_commands.describe(
+        station="Station name or code, e.g. Manchester Piccadilly or MAN",
+        to="Only trains calling at this station",
+        show_all="Show every movement: freight, empty stock and passing trains, with working times",
+    )
+    @app_commands.rename(show_all="all")
+    async def trains(self, ctx: commands.Context, *, station: str, to: Optional[str] = None, show_all: bool = False):
         """Live train departures from a station.
 
         `[p]trains Manchester Piccadilly`
         `[p]trains MAN to EUS` — only trains that call at London Euston
+        `[p]trains MAN --all` — every movement, including freight, empty stock
+        and passing trains, with working timetable times
         """
+        flags = re.compile(r"(?:^|\s)--?(all|detailed|everything)\b", re.I)
+        if flags.search(station):
+            show_all = True
+            station = flags.sub(" ", station).strip()
         if to:
             station = f"{station} to {to}"
         frm, dest, err = self._parse_stations(station)
@@ -650,7 +747,7 @@ class Transport(commands.Cog):
             return await ctx.send(f"❌ {err}", ephemeral=True)
         async with ctx.typing():
             try:
-                msg = await self.train_message(frm[0], dest)
+                msg = await self.train_message(frm[0], dest, show_all)
             except TransportError as e:
                 return await ctx.send(f"❌ {e}", ephemeral=True)
         await self._send(ctx, msg)
