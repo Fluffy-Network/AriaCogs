@@ -1,0 +1,15 @@
+{
+    "author": ["AriaCogs"],
+    "install_msg": "Thanks for installing Transport! Bus times work straight away: `[p]bus Piccadilly Gardens`. For trains, get a free token at https://api-portal.rtt.io and add it with `[p]set api rtt token,<token>`, then try `[p]trains Manchester Piccadilly to Euston`. Use `[p]slash enablecog transport` and `[p]slash sync` for slash commands with station autocomplete.",
+    "name": "Transport",
+    "short": "Live UK train and bus departures",
+    "description": "Live train departures from Realtime Trains (platforms, delays, cancellation reasons, headcodes, and unit allocations if your RTT plan includes them) and live bus departures from bustimes.org, with the vehicle running each journey and a quick Garage lookup.",
+    "tags": ["utility", "trains", "buses", "transport", "uk", "realtime trains"],
+    "requirements": ["tzdata"],
+    "hidden": false,
+    "disabled": false,
+    "min_bot_version": "3.5.0",
+    "max_bot_version": "0.0.0",
+    "min_python_version": [3, 9, 0],
+    "end_user_data_statement": "This cog does not store any user data. Station and stop searches are sent to Realtime Trains and bustimes.org."
+}

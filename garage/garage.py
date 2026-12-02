@@ -616,27 +616,42 @@ class Garage(commands.Cog):
         query = clean_query(registration)
         if not 2 <= len(query) <= 17:
             return await ctx.send("❌ That doesn't look like a registration or VIN.", ephemeral=True)
-        base = (await self.config.base_url()).rstrip("/")
         async with ctx.typing():
             try:
-                data = await self.api(base, "check", query)
+                msg = await self.lookup_message(query)
             except GarageError as e:
                 return await ctx.send(f"❌ {e}", ephemeral=True)
-            data["_base"] = base
-            reg, embed, color = self.vehicle_embed(query, data)
-            bus, photos, photo_note = await self._bus_extras(base, reg, data)
+        view = msg.get("view")
+        try:
+            sent = await ctx.send(**msg)
+        except discord.HTTPException:
+            if not (HAS_V2 and isinstance(view, discord.ui.LayoutView)):
+                raise
+            log.warning("Components V2 card failed; falling back to an embed", exc_info=True)
+            msg = await self.lookup_message(query, force_embed=True)
+            view = msg.get("view")
+            sent = await ctx.send(**msg)
+        if view is not None:
+            view.message = sent
 
-        if HAS_V2:
-            view = VehicleLayout(reg, data, base, color, embed, bus, photos, photo_note)
-            try:
-                view.message = await ctx.send(view=view)
-                return
-            except discord.HTTPException:
-                log.warning("Components V2 card failed; falling back to an embed", exc_info=True)
+    async def lookup_message(self, registration: str, *, force_embed: bool = False) -> dict:
+        """Look a vehicle up and return ``send()`` kwargs for its card. Used by other cogs too.
+
+        Raises GarageError with a user-friendly message on failure.
+        """
+        query = clean_query(registration)
+        if not 2 <= len(query) <= 17:
+            raise GarageError("That doesn't look like a registration or VIN.")
+        base = (await self.config.base_url()).rstrip("/")
+        data = await self.api(base, "check", query)
+        data["_base"] = base
+        reg, embed, color = self.vehicle_embed(query, data)
+        bus, photos, photo_note = await self._bus_extras(base, reg, data)
+        if HAS_V2 and not force_embed:
+            return {"view": VehicleLayout(reg, data, base, color, embed, bus, photos, photo_note)}
         if bus:
             add_bus_to_embed(embed, reg, bus, photos, photo_note)
-        view = VehicleView(reg, data, base, color)
-        view.message = await ctx.send(embed=embed, view=view)
+        return {"embed": embed, "view": VehicleView(reg, data, base, color)}
 
     async def _bus_extras(self, base: str, reg: str, data: dict):
         """For buses/coaches, fetch bustimes.org info and the latest Flickr photos."""
