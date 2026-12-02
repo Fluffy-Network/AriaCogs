@@ -17,6 +17,7 @@ Utility cogs for [Red-DiscordBot](https://github.com/Cog-Creators/Red-DiscordBot
 | **quotes** | Right-click a message → Apps → Quote (or reply with `[p]quote`) to get a quote-card image. Includes the message's image if it has one. |
 | **birthdays** | `[p]birthday set 25/12`. Posts a birthday message and gives a per-server role for 24 hours. Per-user timezones, optional ages, upcoming list, 29 Feb handled. Admins: `[p]birthdayset channel/role/message/test`. |
 | **autocleanup** | `[p]autocleanup add #bot-commands 24h`. Deletes messages once they're older than a set age. Pins kept by default, `--keep 20` keeps the newest 20, plus pause/resume, `run` now, and stats in `list`. |
+| **garage** | `[p]vehicle AB12 CDE` (or `/vehicle`, or a VIN). UK vehicle check via [Garage](https://garage.fluffynet.dev): tax & MOT status, details, recalls, MOT history with defects, mileage history with clocking warnings, bus info. |
 | **archivebox** | `[p]archive <url>` / `/archive` / Apps → Archive link. Sends pages to a self-hosted ArchiveBox instance. |
 
 ## Time formats (reminders & scheduledmsg)
