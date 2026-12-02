@@ -1,15 +1,28 @@
 {
-    "author": ["AriaCogs"],
-    "install_msg": "Thanks for installing Garage! Look up a vehicle with `[p]vehicle AB12 CDE`. Use `[p]slash enablecog garage` and `[p]slash sync` for the /vehicle slash command.",
+    "author": [
+        "AriaCogs"
+    ],
+    "install_msg": "Thanks for installing Garage! Look up a vehicle with `[p]vehicle AB12 CDE`. For bus photos, add a Flickr API key with `[p]set api flickr api_key,<key>`. Use `[p]slash enablecog garage` and `[p]slash sync` for the /vehicle slash command.",
     "name": "Garage",
     "short": "UK vehicle checks: tax, MOT history, mileage and buses",
-    "description": "Look up UK vehicles by registration or VIN using Garage (garage.fluffynet.dev): DVLA tax and vehicle details, DVSA MOT history with defects, mileage history with clocking warnings, outstanding recalls, and bus info from bustimes.org.",
-    "tags": ["utility", "vehicles", "cars", "mot", "dvla", "uk"],
+    "description": "Look up UK vehicles by registration or VIN using Garage (garage.fluffynet.dev): DVLA tax and vehicle details, DVSA MOT history with defects, mileage history with clocking warnings, outstanding recalls, and bus info from bustimes.org with the latest Flickr photos of the bus.",
+    "tags": [
+        "utility",
+        "vehicles",
+        "cars",
+        "mot",
+        "dvla",
+        "uk"
+    ],
     "requirements": [],
     "hidden": false,
     "disabled": false,
     "min_bot_version": "3.5.0",
     "max_bot_version": "0.0.0",
-    "min_python_version": [3, 9, 0],
+    "min_python_version": [
+        3,
+        9,
+        0
+    ],
     "end_user_data_statement": "This cog does not store any user data. Registrations you look up are sent to the Garage service."
 }

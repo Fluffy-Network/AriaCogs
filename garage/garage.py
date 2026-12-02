@@ -17,6 +17,9 @@ from redbot.core.utils.chat_formatting import humanize_number
 log = logging.getLogger("red.ariacogs.garage")
 
 DEFAULT_URL = "https://garage.fluffynet.dev"
+FLICKR_API = "https://api.flickr.com/services/rest/"
+FLICKR_PHOTOS = 4
+FLICKR_CACHE_SECONDS = 3600
 TESTS_PER_PAGE = 3
 DUE_SOON_DAYS = 30
 
@@ -197,7 +200,13 @@ class VehicleView(discord.ui.View):
                 except discord.HTTPException:
                     pass
             return await interaction.followup.send("🚌 This vehicle isn't listed on bustimes.org.", ephemeral=True)
-        await interaction.followup.send(embed=bus_embed(self.reg, info), ephemeral=True)
+        photos, note = await self.cog.flickr_photos(self.reg)
+        if HAS_V2:
+            try:
+                return await interaction.followup.send(view=bus_layout(self.reg, info, photos, note), ephemeral=True)
+            except discord.HTTPException:
+                log.warning("Components V2 bus layout failed; falling back to embeds", exc_info=True)
+        await interaction.followup.send(embeds=bus_embeds(self.reg, info, photos, note), ephemeral=True)
 
 
 def mileage_embed(reg: str, tests: List[dict], color: discord.Color) -> discord.Embed:
@@ -233,6 +242,76 @@ def mileage_embed(reg: str, tests: List[dict], color: discord.Color) -> discord.
     return e
 
 
+def bus_embeds(reg: str, info: dict, photos: List[dict], flickr_note: Optional[str] = None) -> List[discord.Embed]:
+    """Bus details plus up to 4 Flickr photos. Embeds sharing one URL show as a single image gallery."""
+    main = bus_embed(reg, info)
+    gallery_url = main.url or f"https://www.flickr.com/search/?text={quote(clean_query(reg))}"
+    main.url = gallery_url
+    if not photos:
+        if flickr_note:
+            main.add_field(name="📷 Photos", value=flickr_note, inline=False)
+        return [main]
+    credits = []
+    for p in photos:
+        taken = p.get("taken")
+        when = taken.strftime("%d %b %Y") if taken else "date unknown"
+        credits.append(f"[{when}]({p['page']}) by {discord.utils.escape_markdown(p['owner'])}")
+    main.add_field(name=f"📷 Latest photos on Flickr", value="\n".join(credits)[:1024], inline=False)
+    main.set_image(url=photos[0]["image"])
+    embeds = [main]
+    for p in photos[1:]:
+        embeds.append(discord.Embed(url=gallery_url).set_image(url=p["image"]))
+    return embeds
+
+
+HAS_V2 = hasattr(discord.ui, "LayoutView") and hasattr(discord.ui, "MediaGallery")
+
+
+def bus_layout(reg: str, info: dict, photos: List[dict], flickr_note: Optional[str] = None):
+    """Components V2 layout: bus details + a real media gallery (up to 10 images, 4 used)."""
+    v = info["vehicle"]
+    fleet = v.get("fleetCode") or v.get("fleetNumber")
+    title = f"## 🚌 {v.get('operator') or 'Bus'}" + (f" #{fleet}" if fleet else "")
+    details = [f"**{pretty_reg(reg)}**" + (f" · {v['vehicleType']}" if v.get("vehicleType") else "")]
+    extra = []
+    if (v.get("livery") or {}).get("name"):
+        extra.append(f"Livery: {v['livery']['name']}")
+    if v.get("branding"):
+        extra.append(f"Branding: {v['branding']}")
+    if v.get("withdrawn"):
+        extra.append("**Withdrawn**")
+    if extra:
+        details.append(" · ".join(extra))
+    if v.get("notes"):
+        details.append(f"-# {str(v['notes'])[:300]}")
+    text = discord.ui.TextDisplay(title + "\n" + "\n".join(details))
+
+    if v.get("url"):
+        header = discord.ui.Section(text, accessory=discord.ui.Button(label="bustimes.org", url=v["url"]))
+    else:
+        header = text
+    children = [header]
+
+    if photos:
+        children.append(discord.ui.Separator())
+        items = []
+        for p in photos:
+            taken = p["taken"].strftime("%d %b %Y") if p.get("taken") else "Date unknown"
+            items.append(discord.MediaGalleryItem(p["image"], description=f"{taken} · {p['owner']}"[:256]))
+        children.append(discord.ui.MediaGallery(*items))
+        credits = []
+        for p in photos:
+            when = p["taken"].strftime("%d %b %Y") if p.get("taken") else "date unknown"
+            credits.append(f"[{when}]({p['page']}) by {discord.utils.escape_markdown(p['owner'])}")
+        children.append(discord.ui.TextDisplay("-# 📷 Latest photos on Flickr · " + " · ".join(credits)))
+    elif flickr_note:
+        children.append(discord.ui.TextDisplay(f"-# 📷 {flickr_note}"))
+
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(discord.ui.Container(*children, accent_colour=discord.Color(0x1E88E5)))
+    return layout
+
+
 def bus_embed(reg: str, info: dict) -> discord.Embed:
     v = info["vehicle"]
     fleet = v.get("fleetCode") or v.get("fleetNumber")
@@ -266,6 +345,7 @@ class Garage(commands.Cog):
         self.config = Config.get_conf(self, identifier=2718281828, force_registration=True)
         self.config.register_global(base_url=DEFAULT_URL)
         self.session: Optional[aiohttp.ClientSession] = None
+        self._flickr_cache: dict = {}  # reg -> (fetched_at, photos)
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession(headers={"User-Agent": "AriaCogs-Garage/1.0"})
@@ -302,6 +382,72 @@ class Garage(commands.Cog):
             raise GarageError("Couldn't reach Garage.")
         except asyncio.TimeoutError:
             raise GarageError("Garage took too long to respond.")
+
+    # ── Flickr ───────────────────────────────────────────────────────────────
+    async def _flickr_search(self, key: str, **params) -> List[dict]:
+        query = {
+            "method": "flickr.photos.search",
+            "api_key": key,
+            "format": "json",
+            "nojsoncallback": "1",
+            "sort": "date-taken-desc",
+            "media": "photos",
+            "content_types": "0",
+            "safe_search": "1",
+            "per_page": "25",
+            "extras": "date_taken,owner_name,path_alias,url_l,url_c,url_z",
+            **params,
+        }
+        async with self.session.get(FLICKR_API, params=query, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            data = await resp.json(content_type=None)
+        if data.get("stat") != "ok":
+            raise GarageError(f"Flickr: {data.get('message', 'unknown error')}")
+        return data.get("photos", {}).get("photo", [])
+
+    async def flickr_photos(self, reg: str) -> Tuple[List[dict], Optional[str]]:
+        """The most recently *taken* photos of a registration. Returns (photos, note)."""
+        key = (await self.bot.get_shared_api_tokens("flickr")).get("api_key")
+        if not key:
+            return [], "Photos need a Flickr API key — the bot owner can add one with `set api flickr api_key,<key>`."
+        reg = clean_query(reg)
+        cached = self._flickr_cache.get(reg)
+        if cached and asyncio.get_running_loop().time() - cached[0] < FLICKR_CACHE_SECONDS:
+            return cached[1], None if cached[1] else "No photos found on Flickr."
+
+        # Photographers write plates both ways, so search the tag ("yx68upk") and the spaced text ("YX68 UPK").
+        searches = [{"tags": reg.lower()}, {"text": f'"{pretty_reg(reg)}"'}]
+        if pretty_reg(reg) != reg:
+            searches.append({"text": reg})
+        try:
+            results = await asyncio.gather(*(self._flickr_search(key, **p) for p in searches))
+        except (GarageError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            log.warning("Flickr search failed for %s: %s", reg, e)
+            return [], "Couldn't load photos from Flickr right now."
+
+        seen, photos = set(), []
+        for p in (p for batch in results for p in batch):
+            image = p.get("url_l") or p.get("url_c") or p.get("url_z")
+            if p["id"] in seen or not image:
+                continue
+            seen.add(p["id"])
+            unknown = str(p.get("datetakenunknown", "0")) == "1"
+            try:
+                taken = None if unknown else datetime.strptime(p["datetaken"], "%Y-%m-%d %H:%M:%S")
+            except (KeyError, ValueError):
+                taken = None
+            owner_path = p.get("pathalias") or p.get("owner")
+            photos.append({
+                "id": p["id"],
+                "taken": taken,
+                "image": image,
+                "owner": p.get("ownername") or "unknown",
+                "page": f"https://www.flickr.com/photos/{owner_path}/{p['id']}",
+            })
+        # Newest *taken* first; photos without a known date go last.
+        photos.sort(key=lambda p: (p["taken"] is not None, p["taken"] or datetime.min), reverse=True)
+        photos = photos[:FLICKR_PHOTOS]
+        self._flickr_cache[reg] = (asyncio.get_running_loop().time(), photos)
+        return photos, None if photos else "No photos found on Flickr."
 
     # ── Building the main card ───────────────────────────────────────────────
     def vehicle_embed(self, query: str, data: dict) -> Tuple[str, discord.Embed, discord.Color]:
