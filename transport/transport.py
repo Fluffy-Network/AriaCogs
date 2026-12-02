@@ -23,7 +23,12 @@ from redbot.core.data_manager import bundled_data_path
 log = logging.getLogger("red.ariacogs.transport")
 
 RTT_API = "https://data.rtt.io"
-RTT_VERSION = "2026-04-30"
+RTT_VERSION = "2026-12-02"  # allocationData needs a recent API version
+ALLOC_PER_BOARD = 3          # unit lookups per board (each is one RTT request)
+ALLOC_CACHE_SECONDS = 1200   # formations rarely change; keep them 20 minutes
+# RTT's default limits are 10 requests/minute and 100/hour. Keep a margin for boards.
+RTT_MINUTE_RESERVE = 3
+RTT_HOUR_RESERVE = 15
 BUSTIMES = "https://bustimes.org"
 USER_AGENT = "AriaCogs-Transport/1.0 (Red-DiscordBot cog)"
 TRAIN_ROWS = 8
@@ -172,35 +177,42 @@ def _train_status(service: dict) -> str:
     return f"🟢 On time{extra}"
 
 
-def _allocation_text(service: dict) -> str:
-    """'Class 195 · 195105 + 195119 · 4 coaches' when the token has allocation entitlements."""
-    meta = service.get("scheduleMetadata") or {}
-    raw = meta.get("allocations") or service.get("allocationData")
-    if isinstance(raw, dict):
-        raw = raw.get("allocationData") or raw.get("allocations") or raw.get("data") or ([raw] if raw.get("allocationItems") else [])
-    if not isinstance(raw, list) or not raw:
+def _uid(service: dict) -> str:
+    return (service.get("scheduleMetadata") or {}).get("uniqueIdentity", "")
+
+
+def _allocation_text(service: dict, allocations: Optional[list]) -> str:
+    """'185137 + 185116 · Class 185 · 6 coaches' from a service's allocationData."""
+    if not allocations:
         return ""
     index = (service.get("locationMetadata") or {}).get("allocationIndex")
-    alloc = next((a for a in raw if isinstance(a, dict) and a.get("allocationIndex") == index), None) or raw[0]
-    if not isinstance(alloc, dict):
+    alloc = next((a for a in allocations if isinstance(a, dict) and a.get("allocationIndex") == index), None)
+    if alloc is None:
+        alloc = allocations[0] if isinstance(allocations[0], dict) else None
+    if not alloc:
         return ""
-    parts = []
-    if alloc.get("leadingClass"):
-        parts.append(f"Class {alloc['leadingClass']}")
     units = [
         str(i["identity"]) for i in alloc.get("allocationItems") or []
         if isinstance(i, dict) and i.get("identity") and not i.get("identitySuppressed")
     ]
+    parts = []
     if units:
         parts.append(" + ".join(units[:6]))
+    if alloc.get("leadingClass"):
+        parts.append(f"Class {alloc['leadingClass']}")
     if alloc.get("passengerVehicles"):
         parts.append(f"{alloc['passengerVehicles']} coaches")
     return "🚃 " + " · ".join(parts) if parts else ""
 
 
-def train_lines(services: List[dict]) -> List[str]:
+def departing(services: List[dict]) -> List[dict]:
+    return [s for s in services if _departs(s)][:TRAIN_ROWS]
+
+
+def train_lines(services: List[dict], allocations: Optional[Dict[str, list]] = None) -> List[str]:
     lines = []
-    for s in [s for s in services if _departs(s)][:TRAIN_ROWS]:
+    allocations = allocations or {}
+    for s in departing(services):
         t = s.get("temporalData") or {}
         dep = t.get("departure") or {}
         meta = s.get("scheduleMetadata") or {}
@@ -222,7 +234,7 @@ def train_lines(services: List[dict]) -> List[str]:
             sub.append(meta["operator"]["name"])
         if meta.get("trainReportingIdentity"):
             sub.append(f"`{meta['trainReportingIdentity']}`")
-        allocation = _allocation_text(s)
+        allocation = _allocation_text(s, allocations.get(_uid(s)))
         if allocation:
             sub.append(allocation)
         elif loc.get("numberOfVehicles"):
@@ -261,9 +273,9 @@ def rtt_url(crs: str, to_crs: Optional[str]) -> str:
     return url + (f"/to/gb-nr:{to_crs}" if to_crs else "")
 
 
-def train_embed(data: dict, crs: str, to_crs: Optional[str], to_name: Optional[str]) -> discord.Embed:
+def train_embed(data: dict, crs: str, to_crs: Optional[str], to_name: Optional[str], allocations: Optional[Dict[str, list]] = None) -> discord.Embed:
     location = (data.get("query") or {}).get("location") or {"description": crs, "shortCodes": [crs]}
-    lines = train_lines(data.get("services") or [])
+    lines = train_lines(data.get("services") or [], allocations)
     desc = "\n".join(lines) if lines else "No departures in the next two hours."
     title = train_header(location, to_name).replace("## ", "").replace("\n**", " · ").replace("**", "")
     e = discord.Embed(title=title, url=rtt_url(crs, to_crs), description=desc[:4000], color=TRAIN_COLOUR)
@@ -398,6 +410,9 @@ class Transport(commands.Cog):
         self.stations: Optional[Stations] = None
         self._cache: Dict[str, Tuple[float, object]] = {}
         self._rtt_access: Optional[dict] = None
+        self._rtt_remaining: Optional[dict] = None
+        self._rtt_blocked_until = 0.0
+        self._alloc_cache: Dict[str, Tuple[float, list]] = {}
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession(headers={"User-Agent": USER_AGENT})
@@ -468,6 +483,61 @@ class Transport(commands.Cog):
         self._rtt_access = {"source": token, "token": token, "until": None}
         return token
 
+    async def _rtt_get(self, path: str, params: dict) -> Tuple[int, Optional[dict]]:
+        """GET an RTT endpoint with token refresh and rate-limit tracking. Returns (status, json)."""
+        for attempt in range(2):
+            token = await self._rtt_token(force_refresh=attempt == 1)
+            try:
+                async with self.session.get(
+                    f"{RTT_API}{path}",
+                    params=params,
+                    headers={"Authorization": f"Bearer {token}", "Version": RTT_VERSION, "Accept": "application/json"},
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as resp:
+                    self._note_rate_limits(resp.headers)
+                    if resp.status == 401 and attempt == 0:
+                        continue  # access token may have expired: refresh once
+                    if resp.status in (401, 403):
+                        raise TransportError("Realtime Trains rejected the API token.")
+                    if resp.status == 429:
+                        wait = resp.headers.get("retry-after")
+                        self._rtt_blocked_until = time.time() + (int(wait) if wait and wait.isdigit() else 60)
+                        raise TransportError(
+                            f"Realtime Trains' rate limit was hit — try again in {wait or 'a minute'}"
+                            + ("s." if wait and wait.isdigit() else ".")
+                        )
+                    if resp.status == 204:
+                        return 204, None
+                    if resp.status >= 400:
+                        return resp.status, None
+                    return resp.status, await resp.json(content_type=None)
+            except aiohttp.ClientError:
+                raise TransportError("Couldn't reach Realtime Trains.")
+            except asyncio.TimeoutError:
+                raise TransportError("Realtime Trains took too long to respond.")
+        raise TransportError("Realtime Trains rejected the API token.")
+
+    def _note_rate_limits(self, headers):
+        try:
+            self._rtt_remaining = {
+                "minute": int(headers.get("x-ratelimit-remaining-minute", 99)),
+                "hour": int(headers.get("x-ratelimit-remaining-hour", 999)),
+                "at": time.time(),
+            }
+        except ValueError:
+            pass
+
+    def _rtt_spare(self) -> int:
+        """How many optional (allocation) requests we can afford right now."""
+        if time.time() < self._rtt_blocked_until:
+            return 0
+        r = self._rtt_remaining
+        if not r:
+            return ALLOC_PER_BOARD
+        minute = r["minute"] if time.time() - r["at"] < 60 else 10
+        hour = r["hour"] if time.time() - r["at"] < 3600 else 100
+        return max(0, min(minute - RTT_MINUTE_RESERVE, hour - RTT_HOUR_RESERVE))
+
     async def rail_board(self, crs: str, to_crs: Optional[str]) -> dict:
         params = {"code": crs, "timeWindow": "120"}
         if to_crs:
@@ -476,36 +546,49 @@ class Transport(commands.Cog):
         hit = self._cache.get(key)
         if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
             return hit[1]
-        for attempt in range(2):
-            token = await self._rtt_token(force_refresh=attempt == 1)
+        if time.time() < self._rtt_blocked_until:
+            raise TransportError("Realtime Trains' rate limit was hit — try again in a minute.")
+        status, data = await self._rtt_get("/gb-nr/location", params)
+        if status == 204:
+            data = {"services": []}
+        elif status == 400:
+            raise TransportError("Realtime Trains didn't recognise that station.")
+        elif status >= 400 or data is None:
+            raise TransportError(f"Realtime Trains returned an error (HTTP {status}).")
+        self._cache[key] = (time.monotonic(), data)
+        return data
+
+    async def allocations_for(self, services: List[dict]) -> Dict[str, list]:
+        """Unit allocations for the shown trains: cached ones for all, fresh lookups for a few."""
+        out: Dict[str, list] = {}
+        to_fetch = []
+        for svc in services:
+            uid = _uid(svc)
+            if not uid or uid in out:
+                continue
+            hit = self._alloc_cache.get(uid)
+            if hit and time.monotonic() - hit[0] < ALLOC_CACHE_SECONDS:
+                if hit[1]:
+                    out[uid] = hit[1]
+            elif svc.get("locationMetadata", {}).get("allocationIndex") is not None:
+                to_fetch.append(uid)
+        budget = min(ALLOC_PER_BOARD, self._rtt_spare())
+        for uid in to_fetch[:budget]:
             try:
-                async with self.session.get(
-                    f"{RTT_API}/gb-nr/location",
-                    params=params,
-                    headers={"Authorization": f"Bearer {token}", "Version": RTT_VERSION, "Accept": "application/json"},
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as resp:
-                    if resp.status == 401 and attempt == 0:
-                        continue  # access token may have expired: refresh once
-                    if resp.status in (401, 403):
-                        raise TransportError("Realtime Trains rejected the API token.")
-                    if resp.status == 429:
-                        raise TransportError("Realtime Trains is rate-limiting us — try again in a minute.")
-                    if resp.status == 204:
-                        data = {"services": []}
-                    elif resp.status == 400:
-                        raise TransportError("Realtime Trains didn't recognise that station.")
-                    elif resp.status >= 400:
-                        raise TransportError(f"Realtime Trains returned an error (HTTP {resp.status}).")
-                    else:
-                        data = await resp.json(content_type=None)
-            except aiohttp.ClientError:
-                raise TransportError("Couldn't reach Realtime Trains.")
-            except asyncio.TimeoutError:
-                raise TransportError("Realtime Trains took too long to respond.")
-            self._cache[key] = (time.monotonic(), data)
-            return data
-        raise TransportError("Realtime Trains rejected the API token.")
+                status, data = await self._rtt_get("/gb-nr/service", {"uniqueIdentity": uid.split(":", 1)[-1]})
+            except TransportError as e:
+                log.debug("Allocation lookup for %s skipped: %s", uid, e)
+                break  # rate limited or unreachable: show the board without the rest
+            allocs = ((data or {}).get("service") or {}).get("allocationData") or []
+            self._alloc_cache[uid] = (time.monotonic(), allocs)
+            if allocs:
+                out[uid] = allocs
+            if self._rtt_spare() <= 0:
+                break
+        if len(self._alloc_cache) > 500:
+            for k in sorted(self._alloc_cache, key=lambda k: self._alloc_cache[k][0])[:200]:
+                self._alloc_cache.pop(k, None)
+        return out
 
     def _parse_stations(self, text: str) -> Tuple[Optional[Tuple[str, str]], Optional[Tuple[str, str]], Optional[str]]:
         parts = re.split(r"\s+(?:to|->|→)\s+", text.strip(), maxsplit=1, flags=re.I)
@@ -527,7 +610,9 @@ class Transport(commands.Cog):
         }
         updated = datetime.now(UK_TZ).strftime("%H:%M") if UK_TZ else datetime.now().strftime("%H:%M")
         footer = f"Live data from Realtime Trains · updated {updated}"
-        lines = train_lines(data.get("services") or []) or ["No departures in the next two hours."]
+        shown = departing(data.get("services") or [])
+        allocations = await self.allocations_for(shown) if shown else {}
+        lines = train_lines(data.get("services") or [], allocations) or ["No departures in the next two hours."]
         if HAS_V2:
             refresh = discord.ui.Button(label="Refresh", emoji="🔄", style=discord.ButtonStyle.secondary)
             link = discord.ui.Button(label="Realtime Trains", emoji="🌐", url=rtt_url(crs, to_crs))
@@ -547,7 +632,7 @@ class Transport(commands.Cog):
                 footer, TRAIN_COLOUR, [discord.ui.ActionRow(refresh, link)],
             )
             return {"view": layout}
-        return {"embed": train_embed(data, crs, to_crs, to_name)}
+        return {"embed": train_embed(data, crs, to_crs, to_name, allocations)}
 
     @commands.hybrid_command(name="trains", aliases=["train", "departures"])
     @commands.cooldown(3, 20, commands.BucketType.user)
