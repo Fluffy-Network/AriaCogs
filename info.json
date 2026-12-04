@@ -4,6 +4,6 @@
     ],
     "name": "AriaCogs",
     "short": "Utility cogs for Red-DiscordBot",
-    "description": "Reminders, scheduled messages, tags, nickname tracking, quote images and ArchiveBox integration.",
+    "description": "Reminders, scheduled messages, tags, nickname tracking, quote images, ArchiveBox integration and pasting messages to a pastebin.",
     "install_msg": "Thanks for adding AriaCogs! Install a cog with `[p]cog install AriaCogs <cog>`."
 }

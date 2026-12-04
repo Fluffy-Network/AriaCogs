@@ -1,0 +1,26 @@
+{
+    "author": [
+        "AriaCogs"
+    ],
+    "install_msg": "Thanks for installing Pastes! Run `[p]paste` to upload the last 10 messages, or reply to a message with `[p]paste 25`. Optional but recommended: set an API token with `[p]set api pastes token,<token>` (matching API_TOKENS on the server) so image uploads aren't rate limited. Use `[p]slash enablecog pastes` and `[p]slash sync` for /paste and the Apps → Paste menu.",
+    "name": "Pastes",
+    "short": "Upload recent messages (with images) to your pastebin",
+    "description": "Turns the last few messages in a channel into a paste on your Pastes site (pastes.fnsocial.uk by default): timestamps, names, replies, embeds, stickers and attachments. Images are re-uploaded as image pastes so their links don't expire like Discord's do.",
+    "tags": [
+        "utility",
+        "logs",
+        "pastebin",
+        "moderation"
+    ],
+    "requirements": [],
+    "hidden": false,
+    "disabled": false,
+    "min_bot_version": "3.5.0",
+    "max_bot_version": "0.0.0",
+    "min_python_version": [
+        3,
+        9,
+        0
+    ],
+    "end_user_data_statement": "This cog does not store any user data. When someone runs it, the recent messages in that channel (text, names and attachments) are uploaded to the configured pastes site."
+}

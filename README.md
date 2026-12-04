@@ -20,6 +20,7 @@ Utility cogs for [Red-DiscordBot](https://github.com/Cog-Creators/Red-DiscordBot
 | **garage** | `[p]vehicle AB12 CDE` (or `/vehicle`, or a VIN). UK vehicle check via [Garage](https://garage.fluffynet.dev): tax & MOT status, details, recalls, MOT history with defects, mileage history with clocking warnings, bus info with the latest Flickr photos (needs `[p]set api flickr api_key,<key>`). |
 | **transport** | `[p]trains Manchester Piccadilly to Euston` (add `--all` for freight, empty stock and passing trains with working times) · `[p]bus Piccadilly Gardens`. Live train departures from Realtime Trains (platforms, delays, reasons, headcodes, unit allocations on paid RTT plans; needs `[p]set api rtt token,<token>`) and live bus departures from bustimes.org showing the bus on each journey, with a one-click Garage lookup. |
 | **archivebox** | `[p]archive <url>` / `/archive` / Apps → Archive link. Sends pages to a self-hosted ArchiveBox instance. |
+| **pastes** | `[p]paste [count]` (or `/paste`, or Apps → *Paste messages up to here*). Uploads the last 10 messages (up to 100) to [Pastes](https://pastes.fnsocial.uk) as a readable log with timestamps, replies, embeds and attachments. Images are re-uploaded so their links don't expire. Reply to a message to paste up to it. Moderators only by default; settings under `[p]pasteset`. For image-heavy channels, set `[p]set api pastes token,<token>` to match `API_TOKENS` on the server. |
 
 ## Time formats (reminders & scheduledmsg)
 
