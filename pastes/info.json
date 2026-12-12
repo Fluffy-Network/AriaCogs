@@ -2,10 +2,10 @@
     "author": [
         "AriaCogs"
     ],
-    "install_msg": "Thanks for installing Pastes! Run `[p]paste` to upload the last 10 messages, or reply to a message with `[p]paste 25`. Optional but recommended: set an API token with `[p]set api pastes token,<token>` (matching API_TOKENS on the server) so image uploads aren't rate limited. Use `[p]slash enablecog pastes` and `[p]slash sync` for /paste and the Apps → Paste menu.",
-    "name": "Pastes",
+    "install_msg": "Thanks for installing Paste! Run `[p]paste` to upload the last 10 messages, or reply to a message with `[p]paste 25`. Optional but recommended: set an API token with `[p]set api pastes token,<token>` (matching API_TOKENS on the server) so image uploads aren't rate limited. Use `[p]slash enablecog pastes` and `[p]slash sync` for /paste and the Apps → Paste menu.",
+    "name": "Paste",
     "short": "Upload recent messages (with images) to your pastebin",
-    "description": "Turns the last few messages in a channel into a paste on your Pastes site (pastes.fnsocial.uk by default): timestamps, names, replies, embeds, stickers and attachments. Images are re-uploaded as image pastes so their links don't expire like Discord's do.",
+    "description": "Turns the last few messages in a channel into a paste on Paste (pst.fyi by default, or your own server): timestamps, names, replies, embeds, stickers and attachments. Images are re-uploaded as image pastes so their links don't expire like Discord's do.",
     "tags": [
         "utility",
         "logs",

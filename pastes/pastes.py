@@ -1,4 +1,4 @@
-"""Pastes: upload the last few messages in a channel (with images) to a Pastes site."""
+"""Paste: upload the last few messages in a channel (with images) to pst.fyi or another Paste site."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger("red.ariacogs.pastes")
 
-DEFAULT_URL = "https://pastes.fnsocial.uk"
+DEFAULT_URL = "https://pst.fyi"
 EXPIRIES = {"10m": "10 minutes", "1h": "1 hour", "1d": "1 day", "1w": "1 week", "1M": "30 days", "never": "never"}
 MAX_COUNT = 100
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
@@ -45,8 +45,8 @@ class PasteError(Exception):
     pass
 
 
-class Pastes(commands.Cog):
-    """Upload recent messages to a Pastes site."""
+class Pastes(commands.Cog):  # keep this name: Red stores the cog's settings under it
+    """Upload recent messages to Paste (pst.fyi)."""
 
     def __init__(self, bot: Red):
         self.bot = bot
@@ -97,7 +97,7 @@ class Pastes(commands.Cog):
         """Upload an image attachment as an image paste. Returns its permanent link, or None to fall back to Discord's."""
         try:
             data = await att.read()
-            out = await self._post({"kind": "image", "image": base64.b64encode(data).decode(), "title": att.filename[:200], "expiry": expiry})
+            out = await self._post({"kind": "image", "image": base64.b64encode(data).decode(), "title": att.filename[:200], "expiry": expiry, "private": True})
             return out["url"] + "/image"
         except Exception as e:  # never let one image sink the whole export
             log.info("couldn't re-upload %s: %s", att.filename, e)
@@ -201,7 +201,7 @@ class Pastes(commands.Cog):
 
         text = await self._render(msgs, channel, requester, tz, links)
         title = f"#{getattr(channel, 'name', 'dm')} · {len(msgs)} messages · {msgs[-1].created_at.astimezone(tz):%d %b %Y}"
-        out = await self._post({"content": text, "title": title[:200], "language": "plaintext", "expiry": settings["expiry"]})
+        out = await self._post({"content": text, "title": title[:200], "language": "plaintext", "expiry": settings["expiry"], "private": True})  # server conversations are never listed publicly
         return out, len(msgs), len(links)
 
     # ── permissions ──────────────────────────────────────────────────────────
@@ -292,7 +292,7 @@ class Pastes(commands.Cog):
         g = await self.config.guild(ctx.guild).all()
         token = bool((await self.bot.get_shared_api_tokens("pastes")).get("token"))
         await ctx.send(
-            f"**Pastes settings**\nSite: <{await self.config.base_url()}>\nAPI token: {'set' if token else 'not set (image re-uploads capped at %d)' % NO_TOKEN_REHOST}\n"
+            f"**Paste settings**\nSite: <{await self.config.base_url()}>\nAPI token: {'set' if token else 'not set (image re-uploads capped at %d)' % NO_TOKEN_REHOST}\n"
             f"Expiry: {EXPIRIES.get(g['expiry'], g['expiry'])}\nWho can paste: {'everyone' if g['everyone'] else 'moderators'}\n"
             f"Re-upload images: {'yes' if g['rehost'] else 'no'}\nTimezone: {g['timezone']}"
         )
@@ -332,9 +332,9 @@ class Pastes(commands.Cog):
     async def pasteset_url(self, ctx: commands.Context, url: Optional[str] = None):
         """Show or set the pastes site address (bot owner only). Leave empty to reset."""
         if url is None:
-            return await ctx.send(f"Pastes site: <{await self.config.base_url()}>")
+            return await ctx.send(f"Paste site: <{await self.config.base_url()}>")
         url = url.strip("<> ").rstrip("/")
         if not re.match(r"^https?://", url):
             return await ctx.send("❌ The address must start with `http://` or `https://`.")
         await self.config.base_url.set(url)
-        await ctx.send(f"✅ Pastes site set to <{url}>.")
+        await ctx.send(f"✅ Paste site set to <{url}>.")

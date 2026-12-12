@@ -1,0 +1,17 @@
+{
+    "author": [
+        "AriaCogs"
+    ],
+    "install_msg": "Thanks for installing Links! Set it up with `[p]linkset url https://your.shortener` and `[p]set api links token,<token>` (make a token in the shortener's admin → tokens). Then `[p]short <url> [name]`, `[p]shortstats <name>`, or Apps → Shorten links on any message. Use `[p]slash enablecog links` and `[p]slash sync` for slash commands.",
+    "name": "Links",
+    "short": "Make short links on your self-hosted Links shortener",
+    "description": "Shorten links from Discord with your own Links shortener: `[p]short <url> [name]`, click stats with `[p]shortstats`, and an Apps → Shorten links menu that shortens every link in a message. Reuses your existing short link for the same URL, and tags links so you can find them in the shortener's admin.",
+    "tags": ["utility", "links", "url shortener"],
+    "requirements": [],
+    "hidden": false,
+    "disabled": false,
+    "min_bot_version": "3.5.0",
+    "max_bot_version": "0.0.0",
+    "min_python_version": [3, 9, 0],
+    "end_user_data_statement": "This cog does not store any user data. URLs you shorten (and your Discord name and server name, as a note) are sent to the configured Links shortener."
+}
